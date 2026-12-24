@@ -21,6 +21,17 @@ public struct SearchScope: Sendable {
   public let sites: [InstalledSite]
   public let excluded: Set<String>
   fileprivate let referenceDomains: [String: String]
+
+  public var included: [InstalledSite] { sites.filter { !excluded.contains($0.key) } }
+
+  // Match the active scope locally. Do not rebuild the plugin catalog on every keystroke.
+  public func identifiers(for word: String) async -> [String: String] {
+    var patterns = [String: String]()
+    for site in included where site.detail {
+      if let pattern = site.workIDPattern, !pattern.isEmpty { patterns[site.key] = pattern }
+    }
+    return matchingWorkIds(patterns: patterns, query: word)
+  }
 }
 
 extension ProgressSession {
@@ -36,7 +47,8 @@ extension ProgressSession {
     let raw=String(decoding:try JSONEncoder().encode(canonical),as:UTF8.self)
     try await run {store,_ in try store.savePreference(name:"translateTargets",json:raw)}
   }
-  public func querySuggestions(_ library:SourceLibrary,site:InstalledSite,keyword:String,locale:String)async throws->[SiteQuerySuggestion]{
+  public func querySuggestions(_ library:SourceLibrary,site:InstalledSite,keyword:String,locale:String,
+    confirmation: ManualRead? = nil) async throws -> [SiteQuerySuggestion]{
     let word=keyword.trimmingCharacters(in:.whitespacesAndNewlines)
     guard site.searchSuggestions,!word.isEmpty,word.utf8.count<=4096 else{return []}
     var dictionary:[Any]=[]
@@ -45,7 +57,7 @@ extension ProgressSession {
          let rows=try JSONSerialization.jsonObject(with:Data(pack.suggestions(query:word).utf8)) as? [Any],!rows.isEmpty {dictionary=rows;break}
     }
     let args=try JSONSerialization.data(withJSONObject:[word,["dictionary":dictionary]])
-    let raw=try await siteRead(library,site:site.key,method:.searchSuggestions,arguments:String(decoding:args,as:UTF8.self),confirmation:nil)
+    let raw=try await siteRead(library,site:site.key,method:.searchSuggestions,arguments:String(decoding:args,as:UTF8.self),confirmation:confirmation)
     guard let rows=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [[String:Any]] else{throw SiteReadError.malformed}
     var seen=Set<String>(),found=[SiteQuerySuggestion]()
     for row in rows {
@@ -76,6 +88,7 @@ extension ProgressSession {
     let referenceCategories = category.map { [$0] } ?? domains
     var referenceDomains = [String: String]()
     let available = try await installedSites(library).filter { site in
+      guard site.searchEnabled else { return false }
       if metadataOnly {
         guard site.search == true || site.metadataSearch,
               let domain = referenceCategories.first(where: { site.offersReference(in: $0) }) else { return false }
@@ -107,6 +120,7 @@ public struct SiteSearchSection: Identifiable, Sendable {
   public fileprivate(set) var hasNext = true
   public fileprivate(set) var busy = true
   public fileprivate(set) var error: Error?
+  public fileprivate(set) var total: Int?
 }
 
 /// 每次提交的检索词拥有独立的分页状态与请求。离开或提交新词时取消整个检索。
@@ -137,7 +151,7 @@ public actor AggregateSearch {
     words=([keyword]+translatedKeywords.prefix(8)).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty && seen.insert($0.lowercased()).inserted}
     self.revealBlocked = revealBlocked
     referenceDomains = scope.referenceDomains
-    let included = self.keyword.isEmpty ? [] : scope.sites.filter { !scope.excluded.contains($0.key) }
+    let included = self.keyword.isEmpty ? [] : scope.included
     order = included.map(\.key)
     pending = order
     rows = Dictionary(uniqueKeysWithValues: included.map { ($0.key, SiteSearchSection(site: $0)) })
@@ -190,6 +204,7 @@ public actor AggregateSearch {
           let next=try await session.readSitePage(library,site:row.site,keyword:word,page:lane.page+1,cursor:lane.cursor,
                                             referenceDomain:referenceDomains[row.id],revealBlocked:revealBlocked,strictCursor:true)
           if let c=next.cursor,!c.isEmpty,next.hasNext,!lane.cursors.insert(c).inserted {throw SiteReadError.malformed}
+          if words.count == 1 && row.page == 0 && next.total != nil { row.total = next.total }
           lane.page+=1;lane.cursor=next.cursor;lane.more=next.hasNext;nextLanes[word]=lane;pages.append(next.items)
         }catch is CancellationError {throw CancellationError()}catch {failure=error}
       }

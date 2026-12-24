@@ -44,6 +44,18 @@ pub enum BrowseMethod {
     Favorites,
 }
 impl BrowseMethod {
+    pub(super) fn arguments(&self, raw: &str) -> Result<Vec<Value>> {
+        let (_, minimum, maximum) = self.protocol();
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err(SourceFailure::Unsupported);
+        }
+        let args: Vec<Value> = serde_json::from_str(raw).map_err(|_| SourceFailure::Unsupported)?;
+        if !(minimum..=maximum).contains(&args.len()) {
+            return Err(SourceFailure::Unsupported);
+        }
+        Ok(args)
+    }
+
     fn protocol(&self) -> (&'static str, usize, usize) {
         match self {
             Self::Feed => ("feed", 2, 2),
@@ -224,7 +236,7 @@ impl SourceService {
                         "rankingCategories":manifest["rankings"].as_array().into_iter().flatten()
                             .filter_map(|board| board["category"].as_str()).collect::<Vec<_>>(),
                         "metadata":manifest["metadataOnly"], "reverse":manifest["capabilities"]["reverseSearch"],
-                        "reverseCategory":manifest["reverseSearchCategory"]
+                        "reverseCategory":manifest["reverseSearchCategory"], "vpnHint":manifest["network"]["vpnHint"]
                     });
                     for key in ["favorites", "favoriteFolders", "favoriteTarget"] {
                         site[key] = manifest["capabilities"][key].clone();
@@ -236,6 +248,50 @@ impl SourceService {
             }
         }
         Ok(Value::Array(result).to_string())
+    }
+    /// Only the opaque cache partition crosses the host boundary. Never persist
+    /// account data, authentication cookies or proxy settings with a feed.
+    pub fn home_feed_identity(
+        &self,
+        store: Arc<ProgressStore>,
+        source: String,
+        request: Arc<Request>,
+    ) -> Result<Option<String>> {
+        use sha2::{Digest, Sha256};
+        let (manifest, digest) = self
+            .catalog
+            .manifest_with_digest(&source, plugins::budget(&request))?;
+        // A matching local fingerprint cannot prove that a mandatory login
+        // is still accepted. Let the normal feed request confirm access.
+        if manifest["account"]["required"] == true || manifest["account"]["managedAccount"] == true
+        {
+            return Ok(None);
+        }
+        // account.status can itself require a network request. Include all
+        // private plugin state for account sites, in addition to scoped cookies.
+        let account =
+            if manifest["account"].is_object() || manifest["capabilities"]["status"] == true {
+                let state = park_runtime::SourceState::open(&store.root, &source)?;
+                Some(state.snapshot()["data"].clone())
+            } else {
+                None
+            };
+        let entry = self
+            .catalog
+            .installed()?
+            .into_iter()
+            .find(|entry| entry.key == source)
+            .ok_or(SourceFailure::Configuration)?;
+        let context = self.context_hash(&store, &source, &manifest)?;
+        let identity = json!([
+            source,
+            digest,
+            entry.install_generation,
+            entry.category_override,
+            context,
+            account
+        ]);
+        Ok(Some(format!("{:x}", Sha256::digest(identity.to_string()))))
     }
     pub fn source_manifest(&self, source: String, request: Arc<Request>) -> Result<String> {
         Ok(self
@@ -250,29 +306,24 @@ impl SourceService {
         arguments: String,
         request: Arc<Request>,
     ) -> Result<BrowseResult> {
-        let (method, minimum, maximum) = method.protocol();
-        if arguments.len() > 2 * 1024 * 1024 {
-            return Err(SourceFailure::Unsupported);
-        }
-        let args: Vec<Value> =
-            serde_json::from_str(&arguments).map_err(|_| SourceFailure::Unsupported)?;
-        if !(minimum..=maximum).contains(&args.len()) {
-            return Err(SourceFailure::Unsupported);
-        }
+        let args = method.arguments(&arguments)?;
+        let (method, _, _) = method.protocol();
         let trace = Arc::new(park_net::ReadScope::observe());
-        let (manifest, response, digest) = self.catalog.invoke_identified(&source, method, &args,
-            plugins::budget(&request).with_read_scope(trace.clone()), None)?;
-        if response["ok"] == false && matches!(response["error"]["code"].as_str(),
-            Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED" | "CLOUDFLARE")) {
-            if let Some(page) = manual_read::confirmation_page(&manifest, &response["error"]["url"]) {
-                let scope = trace.replay(&page).map(Arc::new);
-                return Ok(BrowseResult { content: None, confirmation: Some(Arc::new(ManualRead {
-                    page, source, digest, method, args, catalog: self.catalog.clone(), scope,
-                    consumed: std::sync::atomic::AtomicBool::new(false),
-                })) });
-            }
-        }
-        Ok(BrowseResult { content: Some(downloads::checked(response)?.to_string()), confirmation: None })
+        let (manifest, response, digest) = self.catalog.invoke_identified(
+            &source,
+            method,
+            &args,
+            plugins::browse_budget(method, &request).with_read_scope(trace.clone()),
+            None,
+        )?;
+        BrowseResult::from_response(
+            &self.catalog,
+            &source,
+            method,
+            &args,
+            &trace,
+            (manifest, response, digest),
+        )
     }
     pub fn source_images(
         &self,
@@ -294,45 +345,174 @@ impl SourceService {
     }
 }
 
+// The runtime represents an undeclared idPattern as "". Regex::new("") succeeds
+// and matches a zero-length prefix, so check both the declaration and the capture.
+fn work_identifier(pattern: &str, text: &str) -> Option<String> {
+    if pattern.trim().is_empty()
+        || text.is_empty()
+        || text.len() > 32768
+        || !text.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let re = regex::Regex::new(pattern).ok()?;
+    let captures = re.captures(text)?;
+    if captures.get(0)?.as_str() != text {
+        return None;
+    }
+    let first = captures.get(usize::from(captures.len() > 1))?.as_str();
+    if first.trim().is_empty() {
+        return None;
+    }
+    match captures.get(2) {
+        Some(second) if second.as_str().trim().is_empty() => None,
+        Some(second) => Some(format!("{first}/{}", second.as_str())),
+        None => Some(first.to_owned()),
+    }
+}
+
+/// Match the ID rules of the user's selected sites, independently of link routing.
+#[uniffi::export]
+pub fn matching_work_ids(
+    patterns: std::collections::HashMap<String, String>,
+    query: String,
+) -> std::collections::HashMap<String, String> {
+    let text = query.trim();
+    patterns
+        .into_iter()
+        .filter_map(|(source, pattern)| work_identifier(&pattern, text).map(|id| (source, id)))
+        .collect()
+}
+
 /// Match declared work references without running a plugin or opening a network connection.
 #[uniffi::export]
-pub fn search_work_refs(catalog: String, query: String, domain: String, links_only: bool) -> Vec<WorkReference> {
-    let text=query.trim();
-    if text.is_empty() || text.len()>32768 {return Vec::new();}
-    let Ok(sites)=serde_json::from_str::<Vec<Value>>(&catalog) else {return Vec::new();};
-    let mut links=Vec::new();
-    let mut ids=Vec::new();
-    let allow_id=!links_only && !text.contains(' ') && text.bytes().any(|b|b.is_ascii_digit());
-    for site in sites.iter().filter(|s|s["detail"]==true && s["enabled"]!=false) {
-        let Some(source)=site["key"].as_str() else {continue;};
-        let mut found=Vec::new();
-        for pattern in site["linkPatterns"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let Ok(re)=regex::Regex::new(pattern) else {continue;};
+pub fn search_work_refs(
+    catalog: String,
+    query: String,
+    domain: String,
+    links_only: bool,
+) -> Vec<WorkReference> {
+    let text = query.trim();
+    if text.is_empty() || text.len() > 32768 {
+        return Vec::new();
+    }
+    let Ok(sites) = serde_json::from_str::<Vec<Value>>(&catalog) else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    let mut ids = Vec::new();
+    let allow_id = !links_only && text.bytes().any(|b| b.is_ascii_digit());
+    for site in sites
+        .iter()
+        .filter(|s| s["detail"] == true && s["enabled"] != false)
+    {
+        let Some(source) = site["key"].as_str() else {
+            continue;
+        };
+        let mut found = Vec::new();
+        for pattern in site["linkPatterns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if pattern.trim().is_empty() {
+                continue;
+            }
+            let Ok(re) = regex::Regex::new(pattern) else {
+                continue;
+            };
             for captures in re.captures_iter(text).take(7) {
-                if let Some(id)=captures.get(usize::from(captures.len()>1)) {
-                    found.push((captures.get(0).unwrap().start(),id.as_str().to_owned()));
+                if let Some(id) = captures.get(usize::from(captures.len() > 1)) {
+                    found.push((captures.get(0).unwrap().start(), id.as_str().to_owned()));
                 }
             }
         }
-        found.sort_by_key(|(offset,_)|*offset);
-        let mut seen=std::collections::HashSet::new();
-        for (_,id) in found {
-            if !id.is_empty() && seen.insert(id.clone()) {
-                links.push(WorkReference{source:source.to_owned(),id});
-                if links.len()==6 {return links;}
+        found.sort_by_key(|(offset, _)| *offset);
+        let mut seen = std::collections::HashSet::new();
+        for (_, id) in found {
+            if !id.trim().is_empty() && seen.insert(id.clone()) {
+                links.push(WorkReference {
+                    source: source.to_owned(),
+                    id,
+                });
+                if links.len() == 6 {
+                    return links;
+                }
             }
         }
-        if allow_id && ids.len()<6 && (domain.is_empty() || site["category"]==domain) {
-            let Some(re)=site["idPattern"].as_str().and_then(|p|regex::Regex::new(p).ok()) else {continue;};
-            if let Some(c)=re.captures(text) {
-                if let Some(first)=c.get(usize::from(c.len()>1)) {
-                    let id=match c.get(2) {Some(second)=>format!("{}/{}",first.as_str(),second.as_str()),None=>first.as_str().to_owned()};
-                    ids.push(WorkReference{source:source.to_owned(),id});
-                }
+        if allow_id && ids.len() < 6 && (domain.is_empty() || site["category"] == domain) {
+            if let Some(id) = site["idPattern"]
+                .as_str()
+                .and_then(|pattern| work_identifier(pattern, text))
+            {
+                ids.push(WorkReference {
+                    source: source.to_owned(),
+                    id,
+                });
             }
         }
     }
-    if links.is_empty(){ids}else{links}
+    if links.is_empty() {
+        ids
+    } else {
+        links
+    }
 }
 #[derive(uniffi::Record)]
-pub struct WorkReference {pub source:String,pub id:String}
+pub struct WorkReference {
+    pub source: String,
+    pub id: String,
+}
+
+#[cfg(test)]
+mod search_reference_tests {
+    use super::*;
+
+    #[test]
+    fn reject_empty_partial_and_invalid_ids() {
+        for pattern in ["", "   ", "(", "^", "[0-9]{2}", "^()123$", "^(123)()$"] {
+            assert_eq!(work_identifier(pattern, "123"), None);
+        }
+        assert_eq!(work_identifier(".*", "word"), None);
+        assert_eq!(work_identifier(r"^X(\d+)$", "X123").as_deref(), Some("123"));
+        assert_eq!(work_identifier(r"^\d+$", "123").as_deref(), Some("123"));
+        assert_eq!(work_identifier(r"^(\d+)[ /](\w+)$", "123 abc").as_deref(), Some("123/abc"));
+    }
+
+    #[test]
+    fn empty_declarations_do_not_take_all_six_slots() {
+        let mut catalog: Vec<_> = (0..7).map(|n| json!({
+            "key": n.to_string(), "detail": true, "idPattern": "", "linkPatterns": [""]
+        })).collect();
+        catalog.push(json!({"key":"off","enabled":false,"detail":true,"idPattern":"^[0-9]+$"}));
+        catalog.push(json!({"key":"other","category":"other","detail":true,"idPattern":"^[0-9]+$"}));
+        catalog.push(json!({"key":"books","category":"comic","detail":true,"idPattern":"^[0-9]+$"}));
+        let raw = Value::Array(catalog).to_string();
+        let refs = search_work_refs(raw.clone(), "123".into(), "comic".into(), false);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((&*refs[0].source, &*refs[0].id), ("books", "123"));
+        assert!(search_work_refs(raw, "123".into(), "".into(), true).is_empty());
+    }
+
+    #[test]
+    fn links_take_priority_and_deduplicate() {
+        let catalog = json!([
+            {"key":"broad","detail":true,"idPattern":".+"},
+            {"key":"books","detail":true,"linkPatterns":["example.org/w/([0-9]+)"]}
+        ]);
+        let refs = search_work_refs(catalog.to_string(),
+            "example.org/w/123 example.org/w/123 example.org/w/456".into(), "".into(), false);
+        assert_eq!(refs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["123", "456"]);
+    }
+
+    #[test]
+    fn scoped_ids_are_not_capped_by_catalog_order() {
+        let mut patterns: std::collections::HashMap<_, _> =
+            (0..9).map(|n| (n.to_string(), "^[0-9]+$".to_owned())).collect();
+        patterns.insert("missing".into(), "".into());
+        let ids = matching_work_ids(patterns, " 123 ".into());
+        assert_eq!(ids.len(), 9);
+        assert_eq!(ids["8"], "123");
+    }
+}

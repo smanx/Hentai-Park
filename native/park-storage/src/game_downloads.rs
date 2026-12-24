@@ -273,11 +273,18 @@ pub fn claim(root: &Path, key: [&str; 4]) -> Result<u64> {
         let attempt = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         row["status"] = json!("running");
         row["attempt"] = json!(attempt);
+        row["error"] = Value::Null;
         Ok(attempt)
     })
 }
 
-pub fn finish_error(root: &Path, key: [&str; 4], attempt: u64, interrupted: bool) -> Result<()> {
+pub fn finish_error(
+    root: &Path,
+    key: [&str; 4],
+    attempt: u64,
+    interrupted: bool,
+    error: Option<&str>,
+) -> Result<()> {
     edit(root, |rows| {
         let i = index(rows, &key)?;
         let row = &mut rows[i];
@@ -285,6 +292,11 @@ pub fn finish_error(root: &Path, key: [&str; 4], attempt: u64, interrupted: bool
             && status(row, &target(row).ok_or(Error::Invalid)?) == Some("running")
         {
             row["status"] = json!(if interrupted { "queued" } else { "failed" });
+            row["error"] = if interrupted {
+                Value::Null
+            } else {
+                json!(error)
+            };
         }
         Ok(())
     })
@@ -367,7 +379,8 @@ pub fn publish(
         crate::recovery::atomic(root, INDEX, &serde_json::to_vec(rows)?).map_err(|_| Error::Invalid)
     };
     save(&rows)?;
-    temp.persist_noclobber(&published_file).map_err(|e| e.error)?;
+    temp.persist_noclobber(&published_file)
+        .map_err(|e| e.error)?;
     rows[i]["status"] = json!("done");
     rows[i]["bytes"] = json!(len);
     rows[i]["total"] = json!(len);

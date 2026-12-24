@@ -195,6 +195,13 @@ impl VideoSource {
                 );
             }
         }
+        if browser_origin.is_none() && !headers.contains_key(http::header::REFERER) {
+            let default_referer = format!("{}/", origin.origin().ascii_serialization());
+            headers.insert(
+                http::header::REFERER,
+                HeaderValue::from_str(&default_referer).map_err(|_| Error::Unavailable)?,
+            );
+        }
         let quality = match &value["quality"] {
             Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|n| n as i64)),
             Value::String(s) => s.parse::<i64>().ok(),
@@ -208,7 +215,11 @@ impl VideoSource {
         // 下载身份保留插件声明的格式，传输使用推断后的规范格式。
         let selection_format = value["format"].as_str().unwrap_or_default().to_owned();
         let format = if selection_format.is_empty() {
-            if hls { "hls".into() } else { "mp4".into() }
+            if hls {
+                "hls".into()
+            } else {
+                "mp4".into()
+            }
         } else {
             selection_format.to_ascii_lowercase()
         };
@@ -255,7 +266,10 @@ mod tests {
         .expect("browser HLS should parse");
         assert!(parsed.hls);
         assert!(parsed.session_scope);
-        assert_eq!(parsed.browser_origin.as_ref().map(Url::as_str), Some("https://missav.ai/"));
+        assert_eq!(
+            parsed.browser_origin.as_ref().map(Url::as_str),
+            Some("https://missav.ai/")
+        );
         assert_eq!(parsed.origin_domains, vec!["missav.ai".to_owned()]);
 
         let mp4 = VideoSource::from_plugin(
@@ -273,5 +287,42 @@ mod tests {
             &json!({"url": "https://surrit.com/abc/playlist.m3u8", "format": "hls"}),
         )
         .is_err());
+    }
+
+    #[test]
+    fn native_mode_defaults_referer_from_media_origin_and_preserves_explicit_referer() {
+        let manifest = json!({
+            "domains": ["missav.ai"],
+            "media": {"mode": "native", "scope": "session", "origin": "https://missav.ai"}
+        });
+        let defaulted = VideoSource::from_plugin(
+            &manifest,
+            &json!({"url": "https://surrit.com/abc/playlist.m3u8", "format": "hls"}),
+        )
+        .expect("native HLS should parse");
+        assert_eq!(
+            defaulted
+                .headers
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://missav.ai/")
+        );
+
+        let explicit = VideoSource::from_plugin(
+            &manifest,
+            &json!({
+                "url": "https://surrit.com/abc/playlist.m3u8",
+                "format": "hls",
+                "headers": {"Referer": "https://missav.ai/cn/demo-001"}
+            }),
+        )
+        .expect("explicit referer should parse");
+        assert_eq!(
+            explicit
+                .headers
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://missav.ai/cn/demo-001")
+        );
     }
 }

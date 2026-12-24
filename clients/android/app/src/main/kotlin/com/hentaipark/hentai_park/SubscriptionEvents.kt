@@ -40,13 +40,13 @@ internal fun JSONObject.postDetail(scope: JSONObject): JSONObject {
     return post.put("blocks",blocks).put("downloadScope",scope)
 }
 
-internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Context, proxy: String, source: String,
+internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Context, source: String,
                                           target: String, id: String): JSONObject? {
     val visited = mutableSetOf<String>()
     var cursor: String? = null
     do {
         val args = JSONArray().put(target).put(JSONObject().put("cursor", cursor ?: JSONObject.NULL))
-        val batch = JSONObject(reader.read(context,proxy) { service, request ->
+        val batch = JSONObject(reader.read(context) { service, request ->
             service.browse(source, BrowseMethod.SUBSCRIPTION_POSTS, args.toString(), request)
         })
         val post = batch.getJSONArray("items").objects().find { it.optString("id") == id }
@@ -85,7 +85,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
                 val args = JSONArray().put(target.work)
                 val saved = withContext(Dispatchers.IO) { store.storedWork(target.source, target.work) }
                 if (saved != null) args.put(JSONObject(saved))
-                val detail = JSONObject(reader.read(context, prefs.proxy) { service, request ->
+                val detail = JSONObject(reader.read(context) { service, request ->
                     service.browse(target.source, BrowseMethod.DETAIL, args.toString(), request)
                 })
                 require(detail.optString("id",target.work)==target.work && detail.optString("title").isNotBlank())
@@ -125,8 +125,8 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             finally { editing = false }
         }
     }
-    Box {
-        TextButton(onClick = { menu = true }, enabled = rows.isNotEmpty() && !editing && !loading) { Text(prefs.tr("管理")) }
+    Box(Modifier.padding(horizontal=16.dp)) {
+        ParkTool(prefs.tr("管理"), R.drawable.more_action, enabled = rows.isNotEmpty() && !editing && !loading) { menu=true }
         DropdownMenu(menu, { menu = false }) {
             DropdownMenuItem(text = { Text(prefs.tr("全部标为已读")) }, onClick = {
                 menu = false
@@ -135,14 +135,15 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             DropdownMenuItem(text = { Text(prefs.tr("清空订阅更新")) }, onClick = { menu = false; deletion = "" })
         }
     }
-    if (editFailed) Text(prefs.tr("操作失败，请重试"), Modifier.padding(12.dp))
+    HorizontalDivider(Modifier.padding(horizontal=16.dp), color=MaterialTheme.colorScheme.outlineVariant)
+    if (editFailed) Text(prefs.tr("操作失败，请重试"), Modifier.padding(16.dp))
     failedTarget?.let { target ->
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text(prefs.tr("操作失败，请重试"), Modifier.weight(1f).padding(12.dp))
             TextButton(onClick = { openTarget(target) }, enabled = !editing) { Text(prefs.tr("重试")) }
         }
     }
-    LazyColumn {
+    if (loading && rows.isEmpty()) PageLoading() else LazyColumn {
         items(rows, key = { it.getString("key") }) { event ->
             ListItem(headlineContent = { Text(event.getString("title")) },
                 supportingContent = { Text(prefs.tr(if (event.getBoolean("unread")) "未读" else "已读")) },
@@ -158,7 +159,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
         }
         item {
             when {
-                loading -> CircularProgressIndicator(Modifier.padding(16.dp))
+                loading -> InlineLoading()
                 loadFailed -> TextButton(onClick = { retry++ }) { Text(prefs.tr("重试")) }
                 more -> TextButton(onClick = { page++ }, enabled = !editing) { Text(prefs.tr("加载更多")) }
                 rows.isEmpty() -> Text(prefs.tr("暂无订阅更新"), Modifier.padding(16.dp))

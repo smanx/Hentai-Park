@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 pub struct ReverseQuery {
     catalog: Arc<SourceCatalog>,
     source: String,
+    digest: String,
     candidates: ReverseCandidates,
     browser: Option<Value>,
 }
@@ -79,7 +80,8 @@ fn checked_rows(rows: &[Value]) -> Result<String> {
             || !score(&r["from"], 864000.0)
             || !score(&r["to"], 864000.0)
             || !(r["uncertain"].is_null() || r["uncertain"].is_boolean())
-            || !(r["episode"].is_null() || r["episode"].is_number() || r["episode"].is_string())
+            || !(r["indirect"].is_null() || r["indirect"].is_boolean())
+            || !(string(&r["episode"]) || r["episode"].is_number())
             || !(r["details"].is_null()
                 || r["details"].is_object() && bounded_tree(&r["details"], 0, &mut 4096))
         {
@@ -107,7 +109,11 @@ fn take_rows(value: Value, max: usize) -> Result<Vec<Value>> {
     }
 }
 impl ReverseCandidates {
-    fn from_value(mut v: Value) -> Result<Self> {
+    fn from_value(v: Value) -> Result<Self> {
+        Self::from_page(v, 20)
+    }
+
+    fn from_page(mut v: Value, limit: usize) -> Result<Self> {
         let continuation = if v.is_object() {
             let next = v["continuation"].take();
             if !next.is_object() || next.to_string().len() > 4194304 {
@@ -116,7 +122,7 @@ impl ReverseCandidates {
             let matches = v["matches"].take();
             if !matches
                 .as_array()
-                .is_some_and(|r| !r.is_empty() && r.len() <= 20)
+                .is_some_and(|r| !r.is_empty() && r.len() <= limit)
             {
                 return invalid();
             }
@@ -130,10 +136,35 @@ impl ReverseCandidates {
             continuation,
         })
     }
+
+    fn advance(&self, value: Value) -> Result<Self> {
+        let next = Self::from_page(value, 1000)?;
+        if self.continuation.is_none()
+            || next.continuation == self.continuation
+            || next.rows.len() < self.rows.len()
+            || !self
+                .rows
+                .iter()
+                .zip(&next.rows)
+                .all(|(a, b)| a["url"] == b["url"] && a["keyword"] == b["keyword"])
+        {
+            return invalid();
+        }
+        checked_rows(&next.rows)?;
+        Ok(next)
+    }
 }
 
 #[uniffi::export]
 impl ReverseCandidates {
+    // 每批携带累计结果。仅在宿主显式选择分批续载后才放宽首屏 20 项限制。
+    pub fn next_batch(&self, json: String) -> Result<Arc<Self>> {
+        let value = serde_json::from_str(&json).map_err(|_| SourceFailure::Unsupported)?;
+        Ok(Arc::new(self.advance(value)?))
+    }
+    pub fn batch_rows(&self) -> Result<String> {
+        checked_rows(&self.rows)
+    }
     #[uniffi::constructor]
     pub fn parse(json: String) -> Result<Arc<Self>> {
         let value = serde_json::from_str(&json).map_err(|_| SourceFailure::Unsupported)?;
@@ -177,21 +208,63 @@ impl ReverseQuery {
     pub fn has_more(&self) -> bool {
         self.candidates.has_more()
     }
+    pub fn has_continuation(&self) -> bool {
+        self.candidates.continuation.is_some()
+    }
+    pub fn batch_rows(&self) -> Result<String> {
+        self.candidates.batch_rows()
+    }
+    pub fn next_batch(&self, request: Arc<Request>) -> Result<Arc<Self>> {
+        let next = self
+            .candidates
+            .continuation
+            .as_ref()
+            .ok_or(SourceFailure::Unsupported)?;
+        let (_, raw) = self.catalog.invoke_installed(
+            &self.source,
+            "reverseSearchMore",
+            &[next.clone(), json!({"batchSize": 20})],
+            plugins::budget(&request),
+            Some(&self.digest),
+        )?;
+        let candidates = self.candidates.advance(downloads::checked(raw)?)?;
+        if request.cancelled.is_cancelled() {
+            return Err(SourceFailure::Cancelled);
+        }
+        Ok(Arc::new(Self {
+            catalog: self.catalog.clone(),
+            source: self.source.clone(),
+            digest: self.digest.clone(),
+            candidates,
+            browser: None,
+        }))
+    }
     pub fn all(&self, request: Arc<Request>) -> Result<String> {
-        if let Some(next) = &self.candidates.continuation {
-            let (_, raw) = self.catalog.invoke(
-                &self.source,
-                "reverseSearchMore",
-                std::slice::from_ref(next),
-                plugins::budget(&request),
-            )?;
-            checked_rows(&take_rows(downloads::checked(raw)?, 1000)?)
-        } else {
+        let mut current = ReverseCandidates {
+            rows: self.candidates.rows.clone(),
+            continuation: self.candidates.continuation.clone(),
+        };
+        let call = Invocation::child(Duration::from_secs(120), &request.cancelled);
+        while let Some(next) = current.continuation.clone() {
             if request.cancelled.is_cancelled() {
                 return Err(SourceFailure::Cancelled);
             }
-            self.candidates.cached_rows()
+            let (_, raw) = self.catalog.invoke_installed(
+                &self.source,
+                "reverseSearchMore",
+                &[next, json!({"batchSize": 20})],
+                call.clone(),
+                Some(&self.digest),
+            )?;
+            current = current.advance(downloads::checked(raw)?)?;
+            if current.rows.len() >= 1000 {
+                break;
+            }
         }
+        if request.cancelled.is_cancelled() {
+            return Err(SourceFailure::Cancelled);
+        }
+        checked_rows(&take_rows(Value::Array(current.rows), 1000)?)
     }
 
     /// 返回需要可见应用内浏览器上传的初始地址。浏览器反搜不会把图片交给
@@ -226,6 +299,10 @@ impl ReverseQuery {
             .and_then(|v| v["resultQuery"].as_str().map(str::to_owned))
     }
 
+    pub fn browser_conditions_json(&self) -> Option<String> {
+        self.browser_conditions().map(|value| value.to_string())
+    }
+
     /// 将同一浏览器会话读到的结果页交回插件解析，生成普通候选查询。
     pub fn browser_result(
         &self,
@@ -237,15 +314,17 @@ impl ReverseQuery {
             return invalid();
         }
         let call = plugins::budget(&request);
-        let (_, raw) = self.catalog.invoke(
+        let (_, raw) = self.catalog.invoke_installed(
             &self.source,
             "reverseSearchResult",
             &[json!({"url": url, "html": html})],
             call,
+            Some(&self.digest),
         )?;
         Ok(Arc::new(Self {
             catalog: self.catalog.clone(),
             source: self.source.clone(),
+            digest: self.digest.clone(),
             candidates: ReverseCandidates::from_value(downloads::checked(raw)?)?,
             browser: None,
         }))
@@ -262,22 +341,34 @@ impl SourceService {
         if png.len() > 1_800_000 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return invalid();
         }
-        let call = plugins::budget(&request);
-        let manifest = self.catalog.manifest(&source, call.clone())?;
+        // 上传与检索共用一次调用，允许插件声明的 80–90 秒请求完成。取消仍由调用方控制。
+        let call = Invocation::child(Duration::from_secs(120), &request.cancelled);
+        let (manifest, digest) = self.catalog.manifest_with_digest(&source, call.clone())?;
         if manifest["capabilities"]["reverseSearch"] != true {
             return invalid();
         }
         let input = json!({"mimeType":"image/png","base64":STANDARD.encode(&png)});
-        let (_, raw) = self
-            .catalog
-            .invoke(&source, "reverseSearch", &[input], call)?;
+        let (_, raw) = self.catalog.invoke_installed(
+            &source,
+            "reverseSearch",
+            &[input],
+            call,
+            Some(&digest),
+        )?;
         let checked = downloads::checked(raw)?;
         if checked.get("browser").is_some() {
-            let browser = checked.get("browser").cloned().ok_or(SourceFailure::Unsupported)?;
+            let browser = checked
+                .get("browser")
+                .cloned()
+                .ok_or(SourceFailure::Unsupported)?;
             let domains = SourceService::declared_domains(&manifest);
             let valid_url = |value: &Value| {
-                let Some(raw) = value.as_str() else { return false };
-                let Ok(url) = Url::parse(raw) else { return false };
+                let Some(raw) = value.as_str() else {
+                    return false;
+                };
+                let Ok(url) = Url::parse(raw) else {
+                    return false;
+                };
                 url.scheme() == "https"
                     && url.port_or_known_default() == Some(443)
                     && url.username().is_empty()
@@ -308,13 +399,18 @@ impl SourceService {
             return Ok(Arc::new(ReverseQuery {
                 catalog: self.catalog.clone(),
                 source,
-                candidates: ReverseCandidates { rows: Vec::new(), continuation: None },
+                digest,
+                candidates: ReverseCandidates {
+                    rows: Vec::new(),
+                    continuation: None,
+                },
                 browser: Some(browser),
             }));
         }
         Ok(Arc::new(ReverseQuery {
             catalog: self.catalog.clone(),
             source,
+            digest,
             candidates: ReverseCandidates::from_value(checked)?,
             browser: None,
         }))
@@ -330,20 +426,34 @@ pub struct ReverseHistory {
 #[uniffi::export]
 impl ReverseHistory {
     pub fn entries(&self) -> String {
-        let entries: Vec<_> = self.rows.iter().take(20).filter_map(|row| {
-            let id = row["id"].as_str()?;
-            let encoded = row["image"].as_str()?;
-            if encoded.is_empty() || encoded.len() > 2_400_000 { return None; }
-            let sources = row["sources"].as_array()?;
-            if !sources.iter().all(Value::is_string) { return None; }
-            Some(json!({"id": id, "sources": sources, "time": row["time"]}))
-        }).collect();
+        let entries: Vec<_> = self
+            .rows
+            .iter()
+            .take(20)
+            .filter_map(|row| {
+                let id = row["id"].as_str()?;
+                let encoded = row["image"].as_str()?;
+                if encoded.is_empty() || encoded.len() > 2_400_000 {
+                    return None;
+                }
+                let sources = row["sources"].as_array()?;
+                if !sources.iter().all(Value::is_string) {
+                    return None;
+                }
+                Some(json!({"id": id, "sources": sources, "time": row["time"]}))
+            })
+            .collect();
         Value::Array(entries).to_string()
     }
 
     pub fn picture(&self, id: String) -> Result<Vec<u8>> {
-        let encoded = self.rows.iter().take(20).find(|row| row["id"] == id)
-            .and_then(|row| row["image"].as_str()).filter(|v| v.len() <= 2_400_000)
+        let encoded = self
+            .rows
+            .iter()
+            .take(20)
+            .find(|row| row["id"] == id)
+            .and_then(|row| row["image"].as_str())
+            .filter(|v| v.len() <= 2_400_000)
             .ok_or(SourceFailure::Storage)?;
         STANDARD.decode(encoded).map_err(|_| SourceFailure::Storage)
     }
@@ -363,10 +473,14 @@ impl ProgressStore {
     }
 
     fn persist_reverse_rows(&self, rows: &[Value]) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| SourceFailure::Storage)?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(&self.root).map_err(|_| SourceFailure::Storage)?;
         serde_json::to_writer(&mut file, rows).map_err(|_| SourceFailure::Storage)?;
-        file.as_file().sync_all().map_err(|_| SourceFailure::Storage)?;
-        file.persist(self.root.join("reverse_search_history.json")).map_err(|_| SourceFailure::Storage)?;
+        file.as_file()
+            .sync_all()
+            .map_err(|_| SourceFailure::Storage)?;
+        file.persist(self.root.join("reverse_search_history.json"))
+            .map_err(|_| SourceFailure::Storage)?;
         Ok(())
     }
 }
@@ -374,33 +488,79 @@ impl ProgressStore {
 #[uniffi::export]
 impl ProgressStore {
     pub fn reverse_history(&self) -> Result<Arc<ReverseHistory>> {
-        let _guard = park_storage::recovery::gate(&self.root, false).map_err(|_| SourceFailure::Storage)?;
-        Ok(Arc::new(ReverseHistory { rows: self.reverse_rows()? }))
+        let _guard =
+            park_storage::recovery::gate(&self.root, false).map_err(|_| SourceFailure::Storage)?;
+        Ok(Arc::new(ReverseHistory {
+            rows: self.reverse_rows()?,
+        }))
     }
 
-    pub fn remember_reverse_image(&self, bytes: Vec<u8>, sources: Vec<String>, time: String) -> Result<()> {
+    pub fn remember_reverse_image(
+        &self,
+        bytes: Vec<u8>,
+        sources: Vec<String>,
+        time: String,
+    ) -> Result<()> {
         use sha2::{Digest, Sha256};
-        if bytes.is_empty() || bytes.len() > 1_800_000 || sources.is_empty()
-            || sources.len() > 256 || sources.iter().any(|k| !park_storage::recovery::valid_key(k))
-            || time.len() > 48 {
+        if bytes.is_empty()
+            || bytes.len() > 1_800_000
+            || sources.is_empty()
+            || sources.len() > 256
+            || sources
+                .iter()
+                .any(|k| !park_storage::recovery::valid_key(k))
+            || time.len() > 48
+        {
             return Err(SourceFailure::Configuration);
         }
-        let _guard = park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
-        if library_updates::settings(self)?["incognito"] == true { return Ok(()); }
+        let _guard =
+            park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
+        if library_updates::settings(self)?["incognito"] == true {
+            return Ok(());
+        }
         let id = format!("{:x}", Sha256::digest(&bytes));
         let mut rows = self.reverse_rows()?;
         rows.retain(|row| row["id"] != id);
         rows.truncate(19);
-        rows.insert(0, json!({"id":id,"image":STANDARD.encode(bytes),"sources":sources,"time":time}));
+        rows.insert(
+            0,
+            json!({"id":id,"image":STANDARD.encode(bytes),"sources":sources,"time":time}),
+        );
         self.persist_reverse_rows(&rows)
     }
 
     pub fn remove_reverse_images(&self, ids: Vec<String>) -> Result<()> {
-        let _guard = park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
+        let _guard =
+            park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
         let mut rows = self.reverse_rows()?;
         let before = rows.len();
         rows.retain(|row| !ids.iter().any(|id| row["id"].as_str() == Some(id.as_str())));
-        if rows.len() != before { self.persist_reverse_rows(&rows)?; }
+        if rows.len() != before {
+            self.persist_reverse_rows(&rows)?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_rows_accepts_normalized_episode_and_rejects_raw_array() {
+        let valid = vec![
+            json!({"title": "Demo A", "url": "https://anilist.co/anime/1", "episode": "1-3", "similarity": 95.5}),
+            json!({"title": "Demo B", "url": "https://anilist.co/anime/2", "episode": 4, "similarity": 80.0}),
+            json!({"title": "Demo C", "url": "https://anilist.co/anime/3", "episode": null, "similarity": 10.0}),
+        ];
+        assert!(checked_rows(&valid).is_ok());
+
+        let invalid_array = vec![
+            json!({"title": "Demo D", "url": "https://anilist.co/anime/4", "episode": [1, 3], "similarity": 50.0}),
+        ];
+        assert!(matches!(
+            checked_rows(&invalid_array),
+            Err(SourceFailure::Unsupported)
+        ));
     }
 }

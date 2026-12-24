@@ -25,7 +25,8 @@ fn safe_url(raw: &str) -> Option<Url> {
             !s.is_empty()
                 && !s.starts_with('-')
                 && !s.ends_with('-')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         }))
     .then_some(uri)
 }
@@ -47,6 +48,16 @@ mod tests {
         .expect("underscore subdomain should pass");
         assert!(nav.document("https://milfy_city_v_1_0e.fgn.cdn.serverable.com/save"));
         assert!(!nav.document("https://evil.com/index.html"));
+    }
+
+    #[test]
+    fn allows_benign_blank_and_srcdoc_subframes_only() {
+        let nav = WebNavigation::from_plugin(&json!({"url": "https://video.example.com/watch/1"}))
+            .expect("valid web navigation");
+        assert!(nav.allows("about:blank", true));
+        assert!(nav.allows("about:srcdoc", true));
+        assert!(!nav.allows("about:blank", false));
+        assert!(!nav.allows("about:srcdoc", false));
     }
 }
 fn names(value: &Value) -> Result<Vec<String>, Error> {
@@ -155,7 +166,7 @@ impl WebNavigation {
         })
     }
     pub fn allows(&self, raw: &str, subframe: bool) -> bool {
-        if subframe && raw == "about:blank" {
+        if subframe && matches!(raw, "about:blank" | "about:srcdoc") {
             return true;
         }
         let Some(url) = safe_url(raw) else {

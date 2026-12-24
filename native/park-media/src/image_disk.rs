@@ -25,8 +25,14 @@ pub fn cache_bytes(cache: &Path, home: bool, clear: bool) -> std::io::Result<u64
         Ok(_) => return Err(Error::new(ErrorKind::InvalidData, "cache_root")),
         Err(e) => return Err(e),
     }
-    if clear && !home { GENERATION.fetch_add(1, Ordering::SeqCst); }
-    let names: &[&str] = if home { &["home_metadata"] } else { &["img", "subscription_media"] };
+    if clear && !home {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
+    let names: &[&str] = if home {
+        &["home_metadata"]
+    } else {
+        &["img", "subscription_media"]
+    };
     let mut pending: Vec<_> = names.iter().map(|name| root.join(name)).collect();
     let mut bytes = 0u64;
     while let Some(path) = pending.pop() {
@@ -36,10 +42,14 @@ pub fn cache_bytes(cache: &Path, home: bool, clear: bool) -> std::io::Result<u64
             Err(e) => return Err(e),
         };
         if meta.is_dir() {
-            for entry in fs::read_dir(&path)? { pending.push(entry?.path()); }
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
         } else if meta.is_file() {
             bytes = bytes.saturating_add(meta.len());
-            if clear { fs::remove_file(path)?; }
+            if clear {
+                fs::remove_file(path)?;
+            }
         }
     }
     Ok(bytes)
@@ -60,11 +70,20 @@ impl ImageCacheEntry {
         cipher: &serde_json::Value,
         limit: u64,
     ) -> Self {
-        let identity = if cipher["type"] == "aes-cbc" {
-            let key = serde_json::json!(["aes-cbc", cipher["key"], cipher["iv"]]);
-            format!("{address}:decrypt:{:x}", Sha256::digest(key.to_string()))
-        } else {
-            address.to_owned()
+        let identity = match cipher["type"].as_str() {
+            Some("aes-cbc") => {
+                let key = serde_json::json!(["aes-cbc", cipher["key"], cipher["iv"]]);
+                format!("{address}:decrypt:{:x}", Sha256::digest(key.to_string()))
+            }
+            Some("xor") => {
+                let key = serde_json::json!(["xor", cipher["key"]]);
+                format!("{address}:decrypt:{:x}", Sha256::digest(key.to_string()))
+            }
+            Some("base-envelope") => {
+                let key = serde_json::json!(["base-envelope"]);
+                format!("{address}:decrypt:{:x}", Sha256::digest(key.to_string()))
+            }
+            _ => address.to_owned(),
         };
         let key = format!(
             "{:x}",
@@ -148,7 +167,9 @@ impl ImageCacheEntry {
             return;
         }
         let Ok(_guard) = DISK.lock() else { return };
-        if self.generation != GENERATION.load(std::sync::atomic::Ordering::SeqCst) { return; }
+        if self.generation != GENERATION.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let Some(path) = self.path(true) else { return };
         let Some(parent) = path.parent() else { return };
         let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) else {

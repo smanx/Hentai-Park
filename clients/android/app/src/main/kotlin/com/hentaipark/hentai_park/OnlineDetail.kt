@@ -1,8 +1,11 @@
 package com.hentaipark.hentai_park
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected as semanticsSelected
@@ -11,7 +14,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
@@ -19,9 +25,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -38,37 +50,71 @@ import org.json.JSONObject
 import uniffi.park_ffi.*
 import java.io.IOException
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 @Composable
 internal fun OnlinePicture(images:SourceImages?,url:String,title:String,prefs:ReaderPreferences,cover:Boolean=false,sourceBlurred:Boolean=false,
                           modifier:Modifier=Modifier,expanded:Boolean=false,onZoom:(Boolean)->Unit={},onStep:(Int)->Unit={},thumb:JSONObject?=null,
-                          failureContent:(@Composable ()->Unit)?=null) {
+                          origin:CoverOrigin?=null,failureContent:(@Composable ()->Unit)?=null,active:Boolean=true) {
+    val anchor = origin?.takeIf { cover && !prefs.blurCovers && !sourceBlurred && thumb == null && it.key.url == url }
+    val memory = LocalDecodedCovers.current
     var attempt by remember(url){mutableIntStateOf(0)}
-    var image by remember(images,url){mutableStateOf<Bitmap?>(null)}
-    var failed by remember(images,url){mutableStateOf(false)}
-    LaunchedEffect(images,url,thumb,attempt){
+    var result by remember(images,url,thumb,origin?.row) {
+        val visible = anchor?.transfer() ?: if (anchor != null && images != null) memory?.current(anchor, images) else null
+        mutableStateOf(visible?.let { CoverLoad(it, true) })
+    }
+    var failed by remember(images,url,thumb){mutableStateOf(false)}
+    if (result == null) LaunchedEffect(images,url,thumb,origin?.row,attempt){
         val loader=images ?: return@LaunchedEffect
         val request=Request()
         val watcher=launch(start=CoroutineStart.UNDISPATCHED){try{awaitCancellation()}finally{request.cancel()}}
         try {
             failed=false
-            image=withContext(Dispatchers.IO){
+            result=withContext(Dispatchers.IO){
                 loader.load(url,request).use { asset ->
-                    readPreviewBitmap(asset.path(),thumb) ?: run {asset.invalidate();throw IOException()}
+                    val path = asset.path()
+                    fun decode() = readPreviewBitmap(path,thumb) ?: run {asset.invalidate();throw IOException()}
+                    if (!cover) CoverLoad(decode(), false)
+                    else withContext(coverDecodeDispatcher) {
+                        if (memory != null && anchor?.row != null) memory.load(anchor.key, anchor.row, loader, path, ::decode)
+                        else CoverLoad(decode(), false)
+                    }
                 }
             }
         } catch(e:CancellationException){throw e}
         catch(_:Exception){failed=true}
         finally {withContext(NonCancellable){watcher.cancelAndJoin();request.close()}}
     }
-    Box(modifier,contentAlignment=androidx.compose.ui.Alignment.Center){
-        val bitmap=image
+    val bitmap = result?.bitmap
+    val position = anchor?.attach(bitmap) ?: Modifier
+    Box(modifier.then(position),contentAlignment=androidx.compose.ui.Alignment.Center){
         when {
             failed && failureContent!=null -> failureContent()
             failed->TextButton(onClick={attempt++}){Text(prefs.tr("重试"))}
-            bitmap==null->CircularProgressIndicator(Modifier.size(24.dp))
-            cover->CoverPicture(bitmap,title,when { prefs.blurCovers->14.dp; sourceBlurred->6.dp; else->0.dp })
-            else->ArticleBitmap(bitmap,title,expanded,onZoom,onStep,8f)
+            bitmap==null->{
+                val show by produceState(!cover, url, attempt) {
+                    if (cover) { delay(150);value=true }
+                }
+                if (show) CircularProgressIndicator(Modifier.size(24.dp))
+            }
+            cover->{
+                LoadedCover(bitmap, title, prefs, sourceBlurred, origin?.detail == true || result?.reused == true)
+            }
+            else->ArticleBitmap(bitmap,title,expanded,onZoom,onStep,8f,active=active)
+        }
+    }
+}
+
+@Composable
+internal fun LoadedCover(bitmap: Bitmap, title: String, prefs: ReaderPreferences, sourceBlurred: Boolean, reused: Boolean) {
+    val blur = when { prefs.blurCovers -> 14.dp; sourceBlurred -> 6.dp; else -> 0.dp }
+    if (reused || !motionAllowed()) {
+        CoverPicture(bitmap, title, blur)
+    } else {
+        val fade = remember(bitmap) { Animatable(0f) }
+        LaunchedEffect(fade) { fade.animateTo(1f, tween(150)) }
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }) {
+            CoverPicture(bitmap, title, blur)
         }
     }
 }
@@ -102,11 +148,26 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     val siteReader = rememberSiteReader(prefs)
     val subscriptionRead = LocalSubscriptionRead.current
     val detail = state.detail
-    val summary = state.summary
+    val summary = if (detail == null) null else state.summary
+    val coverOrigin = if (!metadata && initialEpisode == null && preview != null &&
+        !preview.optBoolean("coverBlurred") && detail?.optBoolean("coverBlurred") != true &&
+        site.optString("type") != "novel") rememberDetailCover(source, id, preview) else null
     var error by remember {mutableStateOf<String?>(null)}
     var attempt by remember {mutableIntStateOf(0)}
     var selected by rememberSaveable {mutableStateOf<Int?>(null)}
     var favorite by remember {mutableStateOf(false)}
+    // 收藏按钮所在的列表项可能已经滚出屏幕，撤销后在页面级重新核对状态。
+    val undoRevision = workUndoRevision()
+    val initialRevision = remember(source, id) { undoRevision }
+    LaunchedEffect(undoRevision) {
+        if (undoRevision != initialRevision && !metadata && state.detail != null) {
+            try {
+                favorite = withContext(Dispatchers.IO) { store.isFavorite(source, id) }
+            } catch (_: StorageException) {
+                android.widget.Toast.makeText(context, prefs.tr("加载失败"), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     var watching by rememberSaveable {mutableStateOf(initialEpisode)}
     var previewPage by rememberSaveable(source,id) { mutableStateOf<Int?>(null) }
     var showExtras by rememberSaveable { mutableStateOf(false) }
@@ -131,7 +192,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                     error="内容不存在或已被删除"
                     return@LaunchedEffect
                 }
-                val found = readSubscriptionPost(siteReader,context,prefs.proxy,source,target,id)
+                val found = readSubscriptionPost(siteReader,context,source,target,id)
                 if (found == null) {
                     error="内容不存在或已被删除"
                     return@LaunchedEffect
@@ -139,7 +200,12 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                 found
             } else if(!metadata && preview?.optString("presentation")=="post" && preview.has("downloadScope")) {
                 preview.postDetail(preview.getJSONObject("downloadScope"))
-            } else JSONObject(siteReader.read(context,prefs.proxy){s,r->s.browse(source,if(metadata) BrowseMethod.METADATA_DETAIL else BrowseMethod.DETAIL,args.toString(),r)})
+            } else {
+                val raw = siteReader.read(context) { s, r ->
+                    s.browse(source, if(metadata) BrowseMethod.METADATA_DETAIL else BrowseMethod.DETAIL, args.toString(), r)
+                }
+                withContext(Dispatchers.Default) { JSONObject(raw) }
+            }
             if(metadata) validateMetadata(json,site)
             require(json.optString("id",id)==id && json.optString("title").isNotBlank())
             if(!metadata){
@@ -159,13 +225,16 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                     json.optString("singleChapterId") == chapter
                 if (found) withContext(Dispatchers.IO) { store.readSubscriptionEvent(subscriptionRead.key) }
             }
+            if (!prefs.hasBlockRules && !json.optBoolean("coverBlurred") &&
+                json.optString("cover").ifBlank { preview?.optString("cover") } == coverOrigin?.key?.url) {
+                coverOrigin?.awaitArrival()
+            }
             state.related = DetailPageState()
             state.detail=json
         } catch(e:CancellationException){throw e}
         catch(e:Exception){RuntimeJournal.sourceFailure(RuntimeJournal.Event.SourceDetail,e); error=sourceMessage(e)}
     }
-    val phoneArticle = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp < 600 &&
-        !metadata && (detail?.optString("mediaKind")?.takeIf(String::isNotBlank)
+    val phoneArticle = !metadata && (detail?.optString("mediaKind")?.takeIf(String::isNotBlank)
             ?: preview?.optString("mediaKind")?.takeIf(String::isNotBlank) ?: site.optString("type")) == "article" &&
         preview?.optString("presentation") != "post" && detail?.optString("presentation") != "post" &&
         preview?.has("downloadScope") != true && subscriptionRead?.post != true
@@ -202,7 +271,18 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         return
     }
     error?.let {SourceReadFailure(source,it,prefs){attempt++};return}
-    val item=detail ?: run {CircularProgressIndicator();return}
+    val phoneLayout = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp < 600
+    val detailPadding = PaddingValues(start=16.dp,end=16.dp,top=if(phoneLayout) 12.dp else 16.dp,bottom=16.dp)
+    val item=detail ?: run {
+        if (preview != null && coverOrigin != null) {
+            Box(Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 1040.dp).padding(detailPadding)) {
+                DetailOverview(preview, null, site, images, prefs, false, openSite, coverOrigin) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+        } else PageLoading()
+        return
+    }
     val title=item.optString("title")
     val capabilities = site.optJSONObject("capabilities")
     val hasResources = !metadata && site.optString("category") == "game" &&
@@ -211,7 +291,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     if (hasResources && viewingResources) {
         ModalBottomSheet(onDismissRequest={viewingResources=false},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).verticalScroll(rememberScrollState()).padding(16.dp)) {
-                GameResources(store,source,site.optString("name",source),id,title,prefs)
+                GameResources(store,source,site.optString("name",source),id,title,prefs,site=site)
             }
         }
     }
@@ -219,7 +299,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     var playingGame by rememberSaveable{mutableStateOf(false)}
     if(isGame && playingGame){
         BackHandler{playingGame=false}
-        GameScreen(source,id,prefs){playingGame=false};return
+        GameScreen(source,id,prefs,title=title){playingGame=false};return
     }
     var voice by rememberSaveable {mutableStateOf(initialEpisode!=null)}
     var voiceTrack by rememberSaveable(source,id){mutableStateOf(initialEpisode)}
@@ -232,7 +312,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     var playingLive by rememberSaveable {mutableStateOf(false)}
     if(live && playingLive){
         BackHandler{playingLive=false}
-        LivePlayer(source,id,title,site,prefs)
+        LivePlayer(source,id,title,site,prefs,back={playingLive=false})
         return
     }
     val isVideo=!live && !metadata && site.optString("type")=="video"
@@ -256,10 +336,11 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     if(activeEpisode!=null) {
         UseReaderToolbar()
         if (isComic || isNovel) {
-            BackHandler { watching = null; previewPage=null }
-            if (isNovel) key(activeEpisode.id) { NovelReader(store, work, activeEpisode, prefs) { watching = null } }
-            else ChapterReader(store, work, activeEpisode, prefs, { watching=null;previewPage=null },
-                previewPage, { previewPage=null }) { watching=it }
+            ReaderBackPreview({ watching = null; previewPage = null }) {
+                if (isNovel) key(activeEpisode.id) { NovelReader(store, work, activeEpisode, prefs) { watching = null } }
+                else ChapterReader(store, work, activeEpisode, prefs, { watching = null; previewPage = null },
+                    previewPage, { previewPage = null }) { watching = it }
+            }
         } else VideoReader(store,work,activeEpisode,prefs,{watching=it},{watching=null},item.optString("description"),summary ?: item)
         return
     }
@@ -273,7 +354,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     val index=selected
     BackHandler(index!=null){selected=null}
     if(index!=null && media.isNotEmpty()){
-        DetailGallery(source,id,title,media,index,images,prefs) { selected=it }
+        DetailGallery(source,id,title,media,index,images,prefs,onClose={selected=null}) { selected=it }
         return
     }
     var historyAttempt by remember(source,id){mutableIntStateOf(0)}
@@ -305,7 +386,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         return
     }
     if (route != null) { showDestination(route); return }
-    if (canReadRelated) LoadRelatedPage(source, id, item, siteReader, prefs, state.related)
+    if (canReadRelated) LoadRelatedPage(source, id, item, siteReader, state.related)
 
     val directory = item.optJSONArray("chapters")
     val book = DownloadBook(source,id,title,site.getString("type"),site.optString("category"),
@@ -340,7 +421,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             subscribing=true
             scope.launch {
                 val message=try {
-                    val added=sourceCall(context,prefs.proxy){s,r->s.saveSubscription(store,null,source,"work",id,title,r)}
+                    val added=sourceCall(context){s,r->s.saveSubscription(store,null,source,"work",id,title,r)}
                     scheduleSubscriptionCheck(context)
                     if(added) "已添加更新订阅" else "该订阅目标已存在"
                 } catch(e:CancellationException){throw e}
@@ -353,9 +434,31 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         }
         PageTranslationAction(prefs,translationOverride,true) { translationOverride=it }
     }
-    val phoneLayout = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp < 600
-    LazyColumn(state=list,contentPadding=PaddingValues(start=16.dp,end=16.dp,top=if(phoneLayout) 12.dp else 16.dp,bottom=16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-        item { DetailOverview(item,preview,site,images,prefs,translating,openSite) {
+    val config = LocalConfiguration.current
+    val kind = site.optString("type")
+    val related = state.related
+    val groups = remember(item, related.rows, source, prefs.filterJson) {
+        val filter = if (prefs.hasBlockRules) prefs.contentFilter() else null
+        filter.use {
+            fun visible(rows: List<JSONObject>) = rows.filter {
+                it.optString("id").isNotBlank() && filter?.matchItem(source, it) == null
+            }.distinctBy { it.getString("id") }
+            buildList {
+                add("同系列" to visible(item.optJSONArray("series").objects()))
+                for (section in item.optJSONArray("relatedSections").objects()) {
+                    add(section.optString("title") to visible(section.optJSONArray("items").objects()))
+                }
+                add("相关作品" to visible(related.rows ?: item.optJSONArray("related").objects()))
+            }
+        }
+    }
+    LazyColumn(
+        state = list,
+        modifier = Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 1040.dp),
+        contentPadding = detailPadding,
+        verticalArrangement = Arrangement.spacedBy(ParkGap.m),
+    ) {
+        item { DetailOverview(item,preview,site,images,prefs,translating,openSite,coverOrigin) {
         if (hasResources) {
             Button(onClick = {
                 val resources=list.layoutInfo.visibleItemsInfo.firstOrNull { it.key=="game-resources" }
@@ -422,17 +525,26 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             }
         }
         if(lastChapter?.isFailure==true)Failure("加载失败",prefs::tr){historyAttempt++}
-        if(live)Row{
-            TextButton(onClick={playingLive=true}){Text(prefs.tr("播放"))}
+        if(live)FlowRow(horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+            Button(onClick={playingLive=true}){Text(prefs.tr("播放"))}
             CaptureButton(source,id,title,prefs)
         }
         if(isVoice && lastChapter?.getOrNull()?.chapterId!=null) FilledTonalButton(onClick={
             voiceTrack=lastChapter?.getOrNull()?.chapterId;voice=true
         }){Text(prefs.tr("继续播放"))}
-        if(isVoice)TextButton(onClick={voiceTrack=null;voice=true}){Text(prefs.tr(if(item.optJSONObject("voiceRoot")?.optString("type")=="directory")"打开目录" else "播放"))}
-        if(canReadComments) FilledTonalButton(onClick={commentsPage=true},modifier=if(phoneLayout) Modifier.fillMaxWidth().heightIn(min=48.dp) else Modifier.fillMaxWidth(),
-            contentPadding=if(phoneLayout) PaddingValues(horizontal=16.dp) else ButtonDefaults.ContentPadding) {
-            Text(prefs.tr("评论"))
+        if(isVoice) {
+            val directory = item.optJSONObject("voiceRoot")?.optString("type") == "directory"
+            ParkTool(prefs.tr(if (directory) "打开目录" else "播放"),
+                if (directory) R.drawable.folder_action else R.drawable.play_action) { voiceTrack = null; voice = true }
+        }
+        if(canReadComments) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                commentsPage = true
+            }, verticalAlignment = Alignment.CenterVertically) {
+                Text(prefs.tr("评论"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Icon(painterResource(R.drawable.settings_next), null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         if(metadata) MetadataActions(source,item,site,catalog,prefs,navigate)
         if(!metadata) DetailVersions(item,site,prefs,openRelated,navigate)
@@ -456,15 +568,13 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         }
         val translated = item.optString("translatedTitle").ifBlank { item.optString("translation") }
         if (translated.isNotBlank()) item {
-            TextButton(onClick = { showExtras = !showExtras }) {
-                Text(prefs.tr(if (showExtras) "收起扩展信息" else "显示扩展信息"))
-            }
+            ParkTool(prefs.tr(if (showExtras) "收起扩展信息" else "显示扩展信息"),
+                R.drawable.settings_info) { showExtras = !showExtras }
             if (showExtras) Text(translated)
         }
         if (!metadata && item.optJSONArray("blockedBlocks")?.length()?.let { it > 0 } == true) item {
-            TextButton(onClick = { showBlocked = !showBlocked }) {
-                Text(prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容"))
-            }
+            ParkTool(prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容"),
+                if (showBlocked) R.drawable.visibility_off else R.drawable.visibility) { showBlocked = !showBlocked }
             if (showBlocked) {
                 Column {
                     item.optJSONArray("blockedBlocks")!!.objects().forEach { block ->
@@ -481,17 +591,21 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             item {
                 val ids=readIds?.getOrNull().orEmpty()
                 val chosen=episodes.filter{it.id in selection}
-                FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    if(selection.isEmpty()) {
+                if(selection.isEmpty()) {
+                    Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                         val unread=episodes.count{it.id !in ids}
                         val suffix=if(unread>0)prefs.tr("（未读 {count}）",mapOf("count" to unread.toString())) else ""
                         Text(if(isVideo)prefs.tr("选集 · {count}",mapOf("count" to episodes.size.toString()))
-                             else prefs.tr("章节 · {count}{unread}",mapOf("count" to episodes.size.toString(),"unread" to suffix)))
-                        TextButton(onClick={reversed=!reversed}){Text(prefs.tr(if(reversed)"倒序" else "正序"))}
-                    } else {
-                        Text(prefs.tr("已选 {count}",mapOf("count" to chosen.size.toString())))
-                        TextButton(enabled=!updating,onClick=::clearSelection){Text(prefs.tr("取消选择"))}
-                        TextButton(enabled=!updating,onClick={selection=ArrayList(episodes.map{it.id})}){Text(prefs.tr("全选"))}
+                             else prefs.tr("章节 · {count}{unread}",mapOf("count" to episodes.size.toString(),"unread" to suffix)),
+                             Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        ParkTool(prefs.tr(if(reversed)"倒序" else "正序"), R.drawable.swap_vertical) { reversed = !reversed }
+                    }
+                } else {
+                    FlowRow(horizontalArrangement=Arrangement.spacedBy(ParkGap.xs)) {
+                        Text(prefs.tr("已选 {count}",mapOf("count" to chosen.size.toString())), Modifier.align(Alignment.CenterVertically),
+                            style = MaterialTheme.typography.titleMedium)
+                        ParkTool(prefs.tr("取消选择"), R.drawable.close_action, enabled = !updating, onClick = ::clearSelection)
+                        ParkTool(prefs.tr("全选"), R.drawable.select_action, enabled = !updating) { selection=ArrayList(episodes.map{it.id}) }
                         WorkDownload(store,book,chosen,prefs,selectedOnly=true,onQueued=::clearSelection)
                         if(!isVideo) {
                             for(read in listOf(true,false)) TextButton(enabled=!updating,onClick={mark(chosen,read)}) {
@@ -519,23 +633,77 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                 }
             }
         }
-        if(isComic && (item.optJSONArray("thumbnails").objects().isNotEmpty() || capabilities?.optBoolean("thumbnails")==true)) item {
-            DetailPreviews(source,id,item,capabilities?.optBoolean("thumbnails")==true,images,prefs,siteReader,
+        if(isComic && ((item.optJSONArray("thumbnails")?.length() ?: 0) > 0 || capabilities.optBoolean("thumbnails"))) item {
+            DetailPreviews(source,id,item,capabilities.optBoolean("thumbnails"),images,prefs,siteReader,
                 enabled=lastChapter?.isSuccess==true && episodes.isNotEmpty()) { index ->
                 previewPage=index
                 watching=(episodes.find{it.id==lastChapter?.getOrNull()?.chapterId} ?: episodes.first()).id
             }
         }
+        if (item.optBoolean("previewOnly") || item.optBoolean("locked") || preview?.optBoolean("locked") == true) {
+            item(key = "preview-only-banner") {
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(ParkRadii.small),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                    ) {
+                        Icon(
+                            androidx.compose.ui.res.painterResource(R.drawable.locked_media),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            prefs.tr("公开预览，完整内容请到原站查看"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
         itemsIndexed(blocks){_,block->
             when(block.optString("type")){
                 "text"->RemoteText(block.optString("text"),translating,prefs,selectable=true)
-                "image","video"->{
+                "image"->{
                     val i=media.indexOf(block)
-                    Column(Modifier.fillMaxWidth().clickable { selected=i }) {
-                        val image=block.optString(if(block.optString("type")=="image")"url" else "preview")
-                        if(block.optString("type")=="image") PostPicture(source,images,block,title,prefs,Modifier.fillMaxWidth())
-                        else if(image.isNotEmpty()) OnlinePicture(images,image,title,prefs,modifier=Modifier.fillMaxWidth())
-                        if(block.optString("type")=="video")Text(prefs.tr("播放"))
+                    Box(Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(ParkRadii.small)).clickable { selected=i }) {
+                        PostPicture(source,images,block,title,prefs,Modifier.fillMaxWidth())
+                    }
+                }
+                "video"->{
+                    val i=media.indexOf(block)
+                    val poster=block.optString("preview")
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(ParkRadii.small))
+                            .background(Color.Black)
+                            .clickable { selected = i },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (poster.isNotEmpty()) {
+                            OnlinePicture(images, poster, title, prefs, cover = true, sourceBlurred = block.optBoolean("blurred"), modifier = Modifier.fillMaxSize())
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(ParkScrims.medium, androidx.compose.foundation.shape.CircleShape)
+                                .padding(ParkGap.m),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                androidx.compose.ui.res.painterResource(R.drawable.play_action),
+                                contentDescription = prefs.tr("播放视频"),
+                                tint = ParkScrims.onScrim,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -552,21 +720,29 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         if(hasResources) item(key="game-resources") {
             if(!viewingResources) GameResources(store,source,site.optString("name",source),id,title,prefs)
         }
-        val series = item.optJSONArray("series").objects()
-        if (series.isNotEmpty()) item {
-            Text(prefs.tr("同系列"),style=MaterialTheme.typography.titleMedium)
-            for (row in series) RelatedWork(row,openRelated)
-        }
-        for (section in item.optJSONArray("relatedSections").objects()) {
-            val rows = section.optJSONArray("items").objects()
-            if (rows.isNotEmpty()) item {
-                Text(section.optString("title"), style = MaterialTheme.typography.titleMedium)
-                for (row in rows) RelatedWork(row, openRelated)
-            }
-        }
-        if (canReadRelated || item.optJSONArray("related").objects().isNotEmpty()) item {
-            RelatedWorksSection(source, item, canReadRelated, prefs, state.related) { row ->
-                RelatedWork(row, openRelated)
+        groups.forEachIndexed { index, (heading, rows) ->
+            val remote = index == groups.lastIndex && canReadRelated
+            val pending = related.requestedPage == 0 || related.requestedPage > related.loadedPage
+            if (rows.isNotEmpty() || remote && (pending || related.more || related.failure != null)) {
+                item {
+                    if (remote) LaunchedEffect(related) {
+                        if (related.requestedPage == 0) related.requestedPage = 1
+                    }
+                    val label = if (index == 0 || index == groups.lastIndex) prefs.tr(heading) else heading.ifBlank { prefs.tr("相关作品") }
+                    Text(label, style = MaterialTheme.typography.titleMedium)
+                }
+                if (rows.isNotEmpty()) {
+                    val aspect = siteGridAspect(rows, kind)
+                    val available = config.screenWidthDp.coerceAtMost(1040) - 32
+                    val columns = adaptiveGridColumns(available, config.fontScale, prefs.gridColumns, aspect > 1f)
+                    val grid = !phoneLayout && available >= 720 && kind != "novel"
+                    relatedWorks(rows, columns, grid) { row ->
+                        RelatedWorkCard(source, kind, row, images, prefs, aspect, translating, openRelated)
+                    }
+                }
+                if (remote && (pending || related.more || related.failure != null)) {
+                    item { RelatedPageActions(source, prefs, related) }
+                }
             }
         }
         if (!metadata) item { DetailBlockActions(prefs, source, id, item) }
@@ -574,34 +750,159 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
 }
 
 @Composable
-internal fun DetailGallery(source: String, id: String, title: String, media: List<JSONObject>, index: Int,
-                           images: SourceImages?, prefs: ReaderPreferences, select: (Int) -> Unit) {
-    val scope=rememberCoroutineScope()
-    val pager=rememberPagerState(initialPage=index.coerceIn(media.indices)){media.size}
-    var zoom by remember(pager.currentPage){mutableStateOf(false)}
-    LaunchedEffect(pager.currentPage){select(pager.currentPage)}
-    Text("$title  ${pager.currentPage+1}/${media.size}",Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.titleMedium)
-    HorizontalPager(pager,Modifier.fillMaxSize(),userScrollEnabled=!zoom){page->
-        val block=media[page]
-        if(block.optString("type")=="image")
-            PostPicture(source,images,block,title,prefs,Modifier.fillMaxSize(),true,onZoom={if(pager.currentPage==page)zoom=it},
-                onStep={step->(page+step).takeIf{it in media.indices}?.let{scope.launch{pager.animateScrollToPage(it)}}})
-        else if(page==pager.settledPage) ArticleVideo(source,id,block,page,prefs)
+internal fun DetailGallery(
+    source: String,
+    id: String,
+    title: String,
+    media: List<JSONObject>,
+    index: Int,
+    images: SourceImages?,
+    prefs: ReaderPreferences,
+    onClose: (() -> Unit)? = null,
+    select: (Int) -> Unit,
+) {
+    UseReaderToolbar()
+    val dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+    val closeAction: () -> Unit = onClose ?: { dispatcher?.onBackPressed() }
+    val scope = rememberCoroutineScope()
+    val pager = rememberPagerState(initialPage = index.coerceIn(media.indices)) { media.size }
+    var zoom by remember(pager.currentPage) { mutableStateOf(false) }
+    var videoFullscreen by remember { mutableStateOf(false) }
+    LaunchedEffect(pager.currentPage) {
+        select(pager.currentPage)
+        videoFullscreen = false
+    }
+    ReaderTheme(prefs, dark = true) {
+        Column(Modifier.fillMaxSize().background(Color.Black)) {
+            if (!videoFullscreen) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = ParkGap.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = closeAction) {
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.back_action), prefs.tr("返回"), tint = Color.White)
+                    }
+                    Text(
+                        text = if (media.size > 1) "$title  ${pager.currentPage + 1}/${media.size}" else title,
+                        modifier = Modifier.weight(1f).padding(end = ParkGap.page),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            HorizontalPager(
+                state = pager,
+                modifier = Modifier.fillMaxSize().weight(1f),
+                userScrollEnabled = !zoom && !videoFullscreen,
+            ) { page ->
+                val block = media[page]
+                if (block.optString("type") == "image") {
+                    PostPicture(
+                        source = source,
+                        images = images,
+                        block = block,
+                        title = title,
+                        prefs = prefs,
+                        modifier = Modifier.fillMaxSize(),
+                        expanded = true,
+                        active = page == pager.currentPage,
+                        onZoom = { if (pager.currentPage == page) zoom = it },
+                        onStep = { step ->
+                            (page + step).takeIf { it in media.indices }?.let {
+                                scope.launch { pager.animateScrollToPage(it) }
+                            }
+                        },
+                    )
+                } else if (page == pager.settledPage) {
+                    ArticleVideo(
+                        source = source,
+                        work = id,
+                        title = title,
+                        block = block,
+                        page = page,
+                        prefs = prefs,
+                        onBack = closeAction,
+                        onFullscreenChange = { videoFullscreen = it },
+                    )
+                } else {
+                    val poster = block.optString("preview")
+                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                        if (poster.isNotBlank()) {
+                            OnlinePicture(images, poster, title, prefs, cover = false, sourceBlurred = block.optBoolean("blurred"), modifier = Modifier.fillMaxSize(), failureContent = {})
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(ParkScrims.medium, androidx.compose.foundation.shape.CircleShape)
+                                .padding(ParkGap.m),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                androidx.compose.ui.res.painterResource(R.drawable.play_action),
+                                contentDescription = null,
+                                tint = ParkScrims.onScrim,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.relatedWorks(
+    rows: List<JSONObject>, columns: Int, grid: Boolean, card: @Composable (JSONObject) -> Unit,
+) {
+    if (grid) {
+        // Let the detail list recycle whole rows without nesting vertical scroll containers.
+        items((rows.size + columns - 1) / columns) { line ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+                repeat(columns) { column ->
+                    Box(Modifier.weight(1f)) { rows.getOrNull(line * columns + column)?.let { card(it) } }
+                }
+            }
+        }
+    } else item {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val peek = if (rows.size > columns) 20.dp else 0.dp
+            val width = ((maxWidth - peek - ParkGap.s * (columns - 1)) / columns).coerceAtLeast(48.dp)
+            ShelfRow(
+                state = rememberLazyListState(),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                verticalAlignment = Alignment.Top,
+            ) {
+                items(rows, key = { it.getString("id") }) { row ->
+                    Box(Modifier.width(width)) { card(row) }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun RelatedWork(row: JSONObject, open: (JSONObject) -> Unit) {
-    val workId = row.optString("id")
-    if (workId.isNotBlank()) TextButton(onClick = { open(row) }) {
-        Text(row.optString("title").ifBlank { workId })
+private fun RelatedWorkCard(
+    source: String, kind: String, row: JSONObject, images: SourceImages?, prefs: ReaderPreferences,
+    aspect: Float, translateTitles: Boolean, open: (JSONObject) -> Unit,
+) {
+    val origin = rememberCoverOrigin(source, row)
+    BoxWithConstraints(Modifier.fillMaxWidth().clickable { origin.capture(); open(row) }) {
+        Column {
+            BrowseTileContent(source, row, kind, row.optString("contentDomain"), images, prefs, aspect,
+                this@BoxWithConstraints.maxWidth, translateTitles, origin, favorite = false)
+        }
     }
 }
 
 @Composable
 private fun LoadRelatedPage(
     source: String, workId: String, detail: JSONObject, reader: ManualSiteReader,
-    prefs: ReaderPreferences, state: DetailPageState,
+    state: DetailPageState,
 ) {
     val context = LocalContext.current
     val page = state.requestedPage
@@ -610,7 +911,7 @@ private fun LoadRelatedPage(
         try {
             val options = JSONObject().put("page", page).put("cursor", state.cursor)
             val args = JSONArray().put(workId).put(options).toString()
-            val result = JSONObject(reader.read(context, prefs.proxy) { service, request ->
+            val result = JSONObject(reader.read(context) { service, request ->
                 service.browse(source, BrowseMethod.RELATED, args, request)
             })
             val previous = if (result.optBoolean("reset")) emptyList()
@@ -629,116 +930,366 @@ private fun LoadRelatedPage(
 }
 
 @Composable
-private fun RelatedWorksSection(
-    source: String, detail: JSONObject, remote: Boolean, prefs: ReaderPreferences,
-    state: DetailPageState, content: @Composable (JSONObject) -> Unit,
-) {
-    // 首次显示才发起读取。请求由作品详情持有，简介展开或回收列表条目不会中断它。
-    if (remote) LaunchedEffect(state) { if (state.requestedPage == 0) state.requestedPage = 1 }
-    val initial = remember(detail) { detail.optJSONArray("related").objects() }
-    val rows = state.rows ?: initial
-    if (rows.isEmpty() && !remote) return
-    Text(prefs.tr("相关作品"), style = MaterialTheme.typography.titleMedium)
-    for (row in rows) content(row)
+private fun RelatedPageActions(source: String, prefs: ReaderPreferences, state: DetailPageState) {
     val failure = state.failure
     when {
         failure != null -> SourceReadFailure(source, failure, prefs) {
             state.failure = null
             state.retry++
         }
-        remote && (state.requestedPage == 0 || state.requestedPage > state.loadedPage) ->
+        state.requestedPage == 0 || state.requestedPage > state.loadedPage ->
             CircularProgressIndicator(Modifier.size(24.dp))
         state.more -> TextButton(onClick = { state.requestedPage = state.loadedPage + 1 }) { Text(prefs.tr("加载更多")) }
     }
 }
 
 @Composable
-internal fun PostPicture(source:String,images:SourceImages?,block:JSONObject,title:String,prefs:ReaderPreferences,modifier:Modifier,
-                        expanded:Boolean=false,onZoom:(Boolean)->Unit={},onStep:(Int)->Unit={}) {
-    val resource=block.optJSONObject("resource")
-    if(resource==null){
-        OnlinePicture(images,block.optString("url"),title,prefs,modifier=modifier,expanded=expanded,onZoom=onZoom,onStep=onStep)
+internal fun PostPicture(
+    source: String,
+    images: SourceImages?,
+    block: JSONObject,
+    title: String,
+    prefs: ReaderPreferences,
+    modifier: Modifier,
+    expanded: Boolean = false,
+    onZoom: (Boolean) -> Unit = {},
+    onStep: (Int) -> Unit = {},
+    active: Boolean = true,
+) {
+    val blurred = block.optBoolean("blurred")
+    val resource = block.optJSONObject("resource")
+    if (resource == null) {
+        OnlinePicture(
+            images = images,
+            url = block.optString("url"),
+            title = title,
+            prefs = prefs,
+            sourceBlurred = blurred,
+            modifier = modifier,
+            expanded = expanded,
+            onZoom = onZoom,
+            onStep = onStep,
+            active = active,
+        )
         return
     }
-    val context=LocalContext.current
-    var attempt by remember(source,block){mutableIntStateOf(0)}
-    var bitmap by remember(source,block){mutableStateOf<Bitmap?>(null)}
-    var failure by remember(source,block){mutableStateOf<String?>(null)}
-    LaunchedEffect(source,block,prefs.proxy,attempt){
-        failure=null
+    val context = LocalContext.current
+    var attempt by remember(source, block) { mutableIntStateOf(0) }
+    var bitmap by remember(source, block) { mutableStateOf<Bitmap?>(null) }
+    var failure by remember(source, block) { mutableStateOf<String?>(null) }
+    LaunchedEffect(source, block, attempt) {
+        failure = null
         try {
-            bitmap=sourceCall(context,prefs.proxy){s,r->s.postImage(source,resource.toString(),r).use{readPreviewBitmap(it.path(),null) ?: throw IOException()}}
-        } catch(e:CancellationException){throw e}
-        catch(e:Exception){failure=sourceMessage(e)}
+            bitmap = sourceCall(context) { s, r ->
+                s.postImage(source, resource.toString(), r).use { readPreviewBitmap(it.path(), null) ?: throw IOException() }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = sourceMessage(e)
+        }
     }
-    Box(modifier,contentAlignment=androidx.compose.ui.Alignment.Center) {
-        val image=bitmap
+    Box(modifier, contentAlignment = androidx.compose.ui.Alignment.Center) {
+        val image = bitmap
         when {
-            failure!=null -> SourceReadFailure(source,failure!!,prefs){attempt++}
-            image!=null -> ArticleBitmap(image,title,expanded,onZoom,onStep,8f)
+            failure != null -> SourceReadFailure(source, failure!!, prefs) { attempt++ }
+            image != null -> {
+                val blurRadius = when {
+                    !expanded && prefs.blurCovers -> 14.dp
+                    !expanded && blurred -> 6.dp
+                    else -> 0.dp
+                }
+                if (blurRadius > 0.dp) {
+                    CoverPicture(image, title, blurRadius)
+                } else {
+                    ArticleBitmap(image, title, expanded, onZoom, onStep, 8f, active = active)
+                }
+            }
             else -> CircularProgressIndicator(Modifier.size(24.dp))
         }
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,prefs:ReaderPreferences) {
-    val episode=block.optString("episodeId").ifBlank {block.optString("id").ifBlank {"media:$page"}}
-    val context=LocalContext.current
-    val lifecycle=LocalLifecycleOwner.current.lifecycle
-    val player=remember{createParkPlayer(context)}
-    var failed by remember{mutableStateOf(false)}
-    var retry by remember{mutableIntStateOf(0)}
-    DisposableEffect(player,lifecycle){
-        val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_PAUSE)player.pause()}
-        val listener=object:Player.Listener{override fun onPlayerError(error:PlaybackException){failed=true}}
-        player.addListener(listener);lifecycle.addObserver(observer)
-        onDispose{lifecycle.removeObserver(observer);player.removeListener(listener);player.release()}
+private fun ArticleVideo(
+    source: String,
+    work: String,
+    title: String,
+    block: JSONObject,
+    page: Int,
+    prefs: ReaderPreferences,
+    onBack: () -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
+) {
+    val episode = block.optString("episodeId").ifBlank { block.optString("id").ifBlank { "media:$page" } }
+    val context = LocalContext.current
+    val activity = remember(context) { context.activity() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val appLocked = LocalAppLocked.current
+    val windowFocusCount = LocalWindowFocusCount.current
+    val view = androidx.compose.ui.platform.LocalView.current
+    val player = remember { createParkPlayer(context) }
+
+    var displayMode by rememberSaveable(source, work, episode) { mutableStateOf(VideoDisplay.Inline) }
+    val fullscreen = displayMode != VideoDisplay.Inline
+    val barMemory = remember { SystemBarMemory() }
+    var speed by rememberSaveable(source, work, episode) { mutableFloatStateOf(1f) }
+    var failed by remember { mutableStateOf(false) }
+    var retry by remember { mutableIntStateOf(0) }
+    var ready by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(false) }
+    var playing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(fullscreen) { onFullscreenChange(fullscreen) }
+    BackHandler(fullscreen) { displayMode = VideoDisplay.Inline }
+
+    DisposableEffect(view, playing, appLocked) {
+        val prev = view.keepScreenOn
+        view.keepScreenOn = playing && !appLocked
+        onDispose { view.keepScreenOn = prev }
     }
-    LaunchedEffect(source,work,episode,retry){
-        val request=Request()
-        val watcher=launch(start=CoroutineStart.UNDISPATCHED){try{awaitCancellation()}finally{request.cancel()}}
-        var session:PostVideo?=null
-        try{
-            failed=false
-            val local=withContext(Dispatchers.IO){
-                val attachment=JSONObject(block.toString())
-                if(!attachment.has("episodeId") && !attachment.has("resource") && attachment.optString("url").isBlank()) attachment.put("episodeId",episode)
-                session=AndroidSources.get(context,prefs.proxy).openPostVideo(source,work,episode,attachment.toString(),request)
+
+    LaunchedEffect(appLocked) {
+        if (appLocked) player.pause()
+    }
+    LaunchedEffect(player, speed) { player.setPlaybackSpeed(speed) }
+
+    DisposableEffect(activity, displayMode, windowFocusCount) {
+        if (activity != null) {
+            val window = activity.window
+            val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+            if (displayMode != VideoDisplay.Inline) {
+                if (!barMemory.recorded) {
+                    val insets = androidx.core.view.ViewCompat.getRootWindowInsets(window.decorView)
+                    barMemory.status = insets?.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars()) ?: true
+                    barMemory.navigation = insets?.isVisible(androidx.core.view.WindowInsetsCompat.Type.navigationBars()) ?: true
+                    barMemory.recorded = true
+                }
+                activity.requestedOrientation = if (displayMode == VideoDisplay.Landscape) {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                }
+                controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (displayMode == VideoDisplay.Landscape) {
+                    controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                    controller.isAppearanceLightNavigationBars = false
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        window.isNavigationBarContrastEnforced = false
+                    }
+                    if (android.os.Build.VERSION.SDK_INT < 35) {
+                        @Suppress("DEPRECATION")
+                        window.navigationBarColor = android.graphics.Color.BLACK
+                    }
+                }
+            } else if (barMemory.recorded) {
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                if (barMemory.status) controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                if (barMemory.navigation) controller.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                barMemory.recorded = false
+            }
+        }
+        onDispose {}
+    }
+
+    DisposableEffect(player, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) player.pause()
+        }
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) { failed = true; buffering = false }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onPlaybackStateChanged(state: Int) {
+                buffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_READY) ready = true
+            }
+        }
+        player.addListener(listener)
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            player.removeListener(listener)
+            player.release()
+            if (activity != null && barMemory.recorded) {
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                val controller = androidx.core.view.WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                if (barMemory.status) controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                if (barMemory.navigation) controller.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                barMemory.recorded = false
+            }
+        }
+    }
+
+    LaunchedEffect(source, work, episode, retry) {
+        val request = Request()
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { request.cancel() }
+        }
+        var session: PostVideo? = null
+        try {
+            failed = false
+            ready = false
+            val local = withContext(Dispatchers.IO) {
+                val attachment = JSONObject(block.toString())
+                if (!attachment.has("episodeId") && !attachment.has("resource") && attachment.optString("url").isBlank()) {
+                    attachment.put("episodeId", episode)
+                }
+                session = AndroidSources.get(context).openPostVideo(source, work, episode, attachment.toString(), request)
                 requireNotNull(session).location()
             }
-            player.setMediaItem(MediaItem.fromUri(local));player.prepare()
-            player.playWhenReady=lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            player.awaitVideoSurface()
+            player.setMediaItem(MediaItem.fromUri(local))
+            player.prepare()
+            player.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !appLocked
             awaitCancellation()
-        }catch(e:CancellationException){throw e}
-        catch(_:Exception){failed=true}
-        finally{withContext(NonCancellable){watcher.cancelAndJoin();session?.close();request.close()}}
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        } finally {
+            withContext(NonCancellable) {
+                watcher.cancelAndJoin()
+                session?.close()
+                request.close()
+            }
+        }
     }
-    if(failed)Failure("媒体播放失败",prefs::tr){retry++}
-    else AndroidView(factory={PlayerView(it).apply{this.player=player}},modifier=Modifier.fillMaxSize())
+
+    if (failed) {
+        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            Failure("媒体播放失败", prefs::tr) { retry++ }
+        }
+    } else {
+        val hostActivity = remember(context) { context.activity() }
+        val audio = remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
+        val stream = android.media.AudioManager.STREAM_MUSIC
+        fun streamVolume() = audio.getStreamVolume(stream).toFloat() / audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        var unmutedVolume by remember { mutableFloatStateOf(1f) }
+        fun changeVolume(level: Float) {
+            val max = audio.getStreamMaxVolume(stream)
+            runCatching { audio.setStreamVolume(stream, Math.round(level.coerceIn(0f, 1f) * max), 0) }
+        }
+        fun mute() {
+            val actual = streamVolume()
+            if (actual > 0) { unmutedVolume = actual; changeVolume(0f) } else changeVolume(unmutedVolume)
+        }
+        val scheme = MaterialTheme.colorScheme
+        val menuColors = remember(scheme) {
+            VideoMenuColors(
+                surface = scheme.surfaceContainerHigh.toArgb(),
+                textPrimary = scheme.onSurface.toArgb(),
+                textSecondary = scheme.onSurfaceVariant.toArgb(),
+                textHint = scheme.onSurfaceVariant.copy(alpha = 0.6f).toArgb(),
+                divider = scheme.outlineVariant.toArgb(),
+                accent = scheme.primary.toArgb(),
+                selection = scheme.secondaryContainer.toArgb(),
+                onSelection = scheme.onSecondaryContainer.toArgb(),
+            )
+        }
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            if (hostActivity != null) {
+                AndroidView(
+                    factory = { _ ->
+                        VideoControls(
+                            hostActivity, player,
+                            { prefs.tr(it) },
+                            { k, p -> prefs.tr(k, p) },
+                            { prefs.videoLongPressSpeed.toFloat() },
+                            { prefs.videoDoubleTapSeekSeconds * 1000L },
+                            menuColors,
+                            pageHorizontally = true,
+                        ).apply {
+                            onFullscreen = { expanded ->
+                                val size = player.videoSize
+                                displayMode = when {
+                                    !expanded -> VideoDisplay.Inline
+                                    size.width > 0 && size.width * size.pixelWidthHeightRatio < size.height -> VideoDisplay.Portrait
+                                    else -> VideoDisplay.Landscape
+                                }
+                            }
+                            onRotate = {
+                                displayMode = if (displayMode == VideoDisplay.Landscape) VideoDisplay.Portrait else VideoDisplay.Landscape
+                            }
+                            onSpeed = { speed = it }
+                            volume = ::streamVolume
+                            this.changeVolume = ::changeVolume
+                            this.mute = ::mute
+                        }.view
+                    },
+                    update = { pv ->
+                        pv.controls?.apply {
+                            setColors(menuColors)
+                            setTitle(title)
+                            setFullscreen(fullscreen)
+                            setSpeed(speed)
+                            setLoading(!ready || buffering)
+                        }
+                    },
+                    onRelease = { pv ->
+                        pv.controls?.release()
+                        pv.player = null
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
 }
 
 @Composable
-private fun SingleComicPage(store:ProgressStore,prefs:ReaderPreferences,key:ChapterKey,open:()->Unit) {
-    val context=LocalContext.current
-    var attempt by remember(key){mutableIntStateOf(0)}
-    var image by remember(key){mutableStateOf<Bitmap?>(null)}
-    var error by remember(key){mutableStateOf<String?>(null)}
-    LaunchedEffect(key,attempt,prefs.proxy){
-        error=null
+private fun SingleComicPage(store: ProgressStore, prefs: ReaderPreferences, key: ChapterKey, open: () -> Unit) {
+    val context = LocalContext.current
+    var attempt by remember(key) { mutableIntStateOf(0) }
+    var image by remember(key) { mutableStateOf<Bitmap?>(null) }
+    var error by remember(key) { mutableStateOf<String?>(null) }
+    LaunchedEffect(key, attempt) {
+        error = null
         try {
-            image=nativeRequest { request->
-                val pages=try {store.chapterImages(key,context.cacheDir.path)}
-                    catch(_:StorageException.UnavailableDownload){AndroidSources.get(context,prefs.proxy).comicChapter(store,key,request)}
-                pages.use {decode(it,0,false,request)}
+            image = nativeRequest { request ->
+                val pages = try {
+                    store.chapterImages(key, context.cacheDir.path)
+                } catch (_: StorageException.UnavailableDownload) {
+                    AndroidSources.get(context).comicChapter(store, key, request)
+                }
+                pages.use { decode(it, 0, false, request) }
             }
-        } catch(e:CancellationException){throw e}
-        catch(e:Exception){error=sourceMessage(e)}
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = sourceMessage(e)
+        }
     }
-    val value=image
-    when {
-        error!=null -> SourceReadFailure(key.source,error!!,prefs){attempt++}
-        value==null -> CircularProgressIndicator()
-        else -> Image(value.asImageBitmap(),prefs.tr("阅读"),Modifier.fillMaxWidth().aspectRatio(value.width.toFloat()/value.height).clickable(onClick=open),contentScale=ContentScale.Fit)
+    val value = image
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(ParkRadii.medium)
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        when {
+            error != null -> SourceReadFailure(key.source, error!!, prefs) { attempt++ }
+            value == null -> Box(
+                modifier = Modifier
+                    .widthIn(max = 900.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(0.72f)
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
+            else -> Image(
+                bitmap = value.asImageBitmap(),
+                contentDescription = prefs.tr("全屏查看"),
+                modifier = Modifier
+                    .widthIn(max = 900.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(value.width.toFloat() / value.height.coerceAtLeast(1))
+                    .clip(shape)
+                    .clickable(onClick = open),
+                contentScale = ContentScale.Fit,
+            )
+        }
     }
 }

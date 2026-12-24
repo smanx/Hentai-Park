@@ -2,7 +2,7 @@ use crate::{BrowserTransport, Error, Invocation, NativeHost, SourceRuntime};
 mod install;
 mod settings;
 mod warm;
-pub use install::{release, PluginPreview};
+pub use install::{compatible_manifest, release, PluginPreview};
 use park_net::{Sessions, Transport};
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,6 +39,7 @@ pub struct SourceCatalog {
     sessions: Arc<Sessions>,
     transport: Arc<Transport>,
     browser: Option<Arc<dyn BrowserTransport>>,
+    app_compatibility: Mutex<Option<(String, u64)>>,
     writers: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     manifests: Mutex<HashMap<(String, String), Value>>,
     warm: warm::WarmPool,
@@ -96,6 +97,7 @@ impl SourceCatalog {
             sessions,
             transport,
             browser: None,
+            app_compatibility: Mutex::new(None),
             writers: Mutex::default(),
             manifests: Mutex::default(),
             warm: warm::WarmPool::default(),
@@ -114,12 +116,37 @@ impl SourceCatalog {
             sessions,
             transport,
             browser: Some(browser),
+            app_compatibility: Mutex::new(None),
             writers: Mutex::default(),
             manifests: Mutex::default(),
             warm: warm::WarmPool::default(),
         }
     }
-    fn inspect_script_cached(&self, key: &str, script: &str, call: Invocation) -> Result<(Value, String), Error> {
+    pub fn set_compatibility(&self, app: &str, api: u64) -> Result<(), Error> {
+        crate::release(app)?;
+        *self.app_compatibility.lock().map_err(|_| Error::Storage)? = Some((app.to_owned(), api));
+        Ok(())
+    }
+    fn ensure_compatible(&self, manifest: &Value) -> Result<(), Error> {
+        let Some((app, api)) = self
+            .app_compatibility
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+        else {
+            return Ok(());
+        };
+        crate::compatible_manifest(manifest, &app, api)
+    }
+    pub fn is_compatible(&self, manifest: &Value) -> bool {
+        self.ensure_compatible(manifest).is_ok()
+    }
+    fn inspect_script_cached(
+        &self,
+        key: &str,
+        script: &str,
+        call: Invocation,
+    ) -> Result<(Value, String), Error> {
         let trimmed = script.trim_start_matches('\u{feff}');
         let digest = format!("{:x}", Sha256::digest(trimmed.as_bytes()));
         let cache_key = (key.to_owned(), digest.clone());
@@ -168,38 +195,70 @@ impl SourceCatalog {
     }
     pub fn management_manifest(&self, key: &str, call: Invocation) -> Result<Value, Error> {
         let _gate = self.lock(false, &call)?;
-        let entry = self.registered()?.into_iter().find(|s| s.key == key).ok_or(Error::Config)?;
+        let entry = self
+            .registered()?
+            .into_iter()
+            .find(|s| s.key == key)
+            .ok_or(Error::Config)?;
         let script = read_script(&self.root, key, &entry.sha256)?;
         let mut manifest = self.inspect_script_cached(key, &script, call)?.0;
+        self.ensure_compatible(&manifest)?;
         if let Some(category) = entry.category_override {
             manifest["category"] = Value::String(category);
         }
         Ok(manifest)
     }
-    pub fn library_source_kinds(&self, keys: &[String], call: Invocation) -> Result<HashMap<String, String>, Error> {
+    pub fn library_source_kinds(
+        &self,
+        keys: &[String],
+        call: Invocation,
+    ) -> Result<HashMap<String, String>, Error> {
         let _gate = self.lock(false, &call)?;
         let wanted: std::collections::HashSet<_> = keys.iter().collect();
         let mut kinds = HashMap::new();
-        for entry in self.registered()?.into_iter().filter(|entry| wanted.contains(&entry.key)) {
+        for entry in self
+            .registered()?
+            .into_iter()
+            .filter(|entry| wanted.contains(&entry.key))
+        {
             let script = read_script(&self.root, &entry.key, &entry.sha256)?;
             let (manifest, _) = self.inspect_script_cached(&entry.key, &script, call.clone())?;
+            if self.ensure_compatible(&manifest).is_err() {
+                continue;
+            }
             if let Some(kind) = manifest["type"].as_str() {
                 kinds.insert(entry.key, kind.to_owned());
             }
         }
         Ok(kinds)
     }
-    pub fn manifest(&self,key:&str,call:Invocation)->Result<Value,Error>{
-        let _gate=self.lock(false,&call)?;
-        let source=self.installed()?.into_iter().find(|s|s.key==key).ok_or(Error::Config)?;
-        let script = read_script(&self.root, key, &source.sha256)?;
-        Ok(self.inspect_script_cached(key, &script, call)?.0)
-    }
-    pub fn manifest_with_digest(&self, key: &str, call: Invocation) -> Result<(Value, String), Error> {
+    pub fn manifest(&self, key: &str, call: Invocation) -> Result<Value, Error> {
         let _gate = self.lock(false, &call)?;
-        let entry = self.installed()?.into_iter().find(|r| r.key == key).ok_or(Error::Config)?;
+        let source = self
+            .installed()?
+            .into_iter()
+            .find(|s| s.key == key)
+            .ok_or(Error::Config)?;
+        let script = read_script(&self.root, key, &source.sha256)?;
+        let manifest = self.inspect_script_cached(key, &script, call)?.0;
+        self.ensure_compatible(&manifest)?;
+        Ok(manifest)
+    }
+    pub fn manifest_with_digest(
+        &self,
+        key: &str,
+        call: Invocation,
+    ) -> Result<(Value, String), Error> {
+        let _gate = self.lock(false, &call)?;
+        let entry = self
+            .installed()?
+            .into_iter()
+            .find(|r| r.key == key)
+            .ok_or(Error::Config)?;
         let bytes = read_script(&self.root, key, &entry.sha256)?;
-        self.inspect_script_cached(key, &bytes, call)
+        let result = self.inspect_script_cached(key, &bytes, call)?;
+        self.ensure_compatible(&result.0)?;
+        Ok(result)
     }
     pub fn invoke(
         &self,
@@ -220,23 +279,40 @@ impl SourceCatalog {
         call: Invocation,
         expected_digest: Option<&str>,
     ) -> Result<(Value, Value), Error> {
-        let (manifest, response, _) = self.invoke_identified(key, method, args, call, expected_digest)?;
+        let (manifest, response, _) =
+            self.invoke_identified(key, method, args, call, expected_digest)?;
         Ok((manifest, response))
     }
 
     pub fn invoke_identified(
-        &self, key: &str, method: &str, args: &[Value], call: Invocation, expected_digest: Option<&str>,
+        &self,
+        key: &str,
+        method: &str,
+        args: &[Value],
+        call: Invocation,
+        expected_digest: Option<&str>,
     ) -> Result<(Value, Value, String), Error> {
         self.run_method(key, method, args, call, expected_digest, None)
     }
 
-    pub fn set_managed_account(&self, key: &str, enabled: bool, call: Invocation) -> Result<Value, Error> {
-        let (_, result, _) = self.run_method(key, "account.enableManaged", &[], call, None, Some(enabled))?;
+    pub fn set_managed_account(
+        &self,
+        key: &str,
+        enabled: bool,
+        call: Invocation,
+    ) -> Result<Value, Error> {
+        let (_, result, _) =
+            self.run_method(key, "account.enableManaged", &[], call, None, Some(enabled))?;
         Ok(result)
     }
 
     fn run_method(
-        &self, key: &str, method: &str, args: &[Value], call: Invocation, expected_digest: Option<&str>,
+        &self,
+        key: &str,
+        method: &str,
+        args: &[Value],
+        call: Invocation,
+        expected_digest: Option<&str>,
         managed: Option<bool>,
     ) -> Result<(Value, Value, String), Error> {
         call.check()?;
@@ -272,6 +348,7 @@ impl SourceCatalog {
             .ok_or(Error::Config)?;
         let bytes = read_script(&self.root, key, &source.sha256)?;
         let (manifest, sha_digest) = self.inspect_script_cached(key, &bytes, call.clone())?;
+        self.ensure_compatible(&manifest)?;
         let digest = if source.sha256.is_empty() {
             sha_digest
         } else {
@@ -293,7 +370,11 @@ impl SourceCatalog {
             state.set_option("managedAccount", enabled.into(), &call)?;
             self.warm.invalidate(key);
             if !enabled {
-                return Ok((manifest, serde_json::json!({"ok":true,"value":null}), digest));
+                return Ok((
+                    manifest,
+                    serde_json::json!({"ok":true,"value":null}),
+                    digest,
+                ));
             }
         }
         let domains = park_storage::cookies::declared_domains(&manifest);
@@ -391,7 +472,12 @@ mod tests {
         let call = || Invocation::new(Duration::from_secs(10));
 
         let (_, r1) = catalog
-            .invoke("warmtest", "feed", &[serde_json::json!("f"), serde_json::json!({})], call())
+            .invoke(
+                "warmtest",
+                "feed",
+                &[serde_json::json!("f"), serde_json::json!({})],
+                call(),
+            )
             .unwrap();
         assert_eq!(r1["ok"], true, "feed1 failed: {r1}");
 
@@ -407,7 +493,12 @@ mod tests {
         assert_eq!(r2["value"]["items"][0]["id"], "kept:a");
 
         catalog
-            .source_options("warmtest", Some(("mode", Value::String("b".into()))), false, call())
+            .source_options(
+                "warmtest",
+                Some(("mode", Value::String("b".into()))),
+                false,
+                call(),
+            )
             .unwrap();
         let (_, r3) = catalog
             .invoke(
@@ -421,7 +512,12 @@ mod tests {
         assert_eq!(r3["error"]["code"], "CONFIG");
 
         let (_, r4) = catalog
-            .invoke("warmtest", "feed", &[serde_json::json!("f"), serde_json::json!({})], call())
+            .invoke(
+                "warmtest",
+                "feed",
+                &[serde_json::json!("f"), serde_json::json!({})],
+                call(),
+            )
             .unwrap();
         assert_eq!(r4["ok"], true);
         let (_, r5) = catalog

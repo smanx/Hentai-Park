@@ -3,6 +3,7 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Park.Core.Configuration;
 using Park.Core.Localization;
 using Windows.UI;
@@ -42,9 +43,18 @@ public sealed class ParkBrushScheme
     public SolidColorBrush Outline { get; } = new();
     public SolidColorBrush OutlineVariant { get; } = new();
     public SolidColorBrush Primary { get; } = new();
+    public SolidColorBrush PrimaryPointerOver { get; } = new();
+    public SolidColorBrush PrimaryPressed { get; } = new();
     public SolidColorBrush OnPrimary { get; } = new();
     public SolidColorBrush SecondaryContainer { get; } = new();
+    public SolidColorBrush SecondaryContainerPointerOver { get; } = new();
+    public SolidColorBrush SecondaryContainerPressed { get; } = new();
     public SolidColorBrush OnSecondaryContainer { get; } = new();
+    public SolidColorBrush ContainerHighestPointerOver { get; } = new();
+    public SolidColorBrush ContainerHighestPressed { get; } = new();
+    public SolidColorBrush CardPointerOver { get; } = new();
+    public SolidColorBrush CardPressed { get; } = new();
+    public SolidColorBrush SubtleBorder { get; } = new();
     public SolidColorBrush Error { get; } = new();
     public SolidColorBrush OnError { get; } = new();
 
@@ -61,9 +71,18 @@ public sealed class ParkBrushScheme
         Outline.Color = colors.Outline;
         OutlineVariant.Color = colors.OutlineVariant;
         Primary.Color = colors.Primary;
+        PrimaryPointerOver.Color = ParkTheme.ShiftTone(colors.Primary, colors.IsDark ? 0.06 : -0.06);
+        PrimaryPressed.Color = ParkTheme.ShiftTone(colors.Primary, colors.IsDark ? -0.06 : -0.12);
         OnPrimary.Color = colors.OnPrimary;
         SecondaryContainer.Color = colors.SecondaryContainer;
+        SecondaryContainerPointerOver.Color = ParkTheme.ShiftTone(colors.SecondaryContainer, colors.IsDark ? 0.05 : -0.05);
+        SecondaryContainerPressed.Color = ParkTheme.ShiftTone(colors.SecondaryContainer, colors.IsDark ? -0.04 : -0.09);
         OnSecondaryContainer.Color = colors.OnSecondaryContainer;
+        ContainerHighestPointerOver.Color = ParkTheme.ShiftTone(colors.ContainerHighest, colors.IsDark ? 0.06 : -0.05);
+        ContainerHighestPressed.Color = ParkTheme.ShiftTone(colors.ContainerHighest, colors.IsDark ? -0.04 : -0.09);
+        CardPointerOver.Color = ParkTheme.ShiftTone(colors.Card, colors.IsDark ? 0.04 : -0.03);
+        CardPressed.Color = ParkTheme.ShiftTone(colors.Card, colors.IsDark ? 0.01 : -0.06);
+        SubtleBorder.Color = Color.FromArgb(colors.IsDark ? (byte)28 : (byte)24, colors.OnSurface.R, colors.OnSurface.G, colors.OnSurface.B);
         Error.Color = colors.Error;
         OnError.Color = colors.OnError;
     }
@@ -141,7 +160,7 @@ public static class ParkTheme
             ? Color.FromArgb(255, 0xD9, 0x77, 0x57)
             : (dark ? AdjustLightness(accent, 0.08) : accent);
 
-        var textSurface = dark ? Hex(0x34322E) : Hex(0xDCD8D0);
+        var textSurface = dark ? Hex(0x303C4E) : Hex(0xDAE1EB);
         for (var i = 0; i < 100 && ContrastRatio(primary, textSurface) < 4.5; i++)
         {
             primary = AdjustLightness(primary, dark ? 0.01 : -0.01);
@@ -159,18 +178,18 @@ public static class ParkTheme
         {
             return new ParkColorScheme(
                 IsDark: true,
-                Surface: Hex(0x11100F),
-                Workspace: Hex(0x181715),
-                Card: Hex(0x1E1D1A),
-                ContainerHigh: Hex(0x272522),
-                ContainerHighest: Hex(0x312F2B),
-                OnSurface: Hex(0xECE9E3),
-                OnSurfaceVariant: Hex(0xA39E94),
-                Outline: Hex(0x827C72),
-                OutlineVariant: Hex(0x34322E),
+                Surface: Hex(0x0D1119),
+                Workspace: Hex(0x111722),
+                Card: Hex(0x191F2B),
+                ContainerHigh: Hex(0x202938),
+                ContainerHighest: Hex(0x283242),
+                OnSurface: Hex(0xEDEDED),
+                OnSurfaceVariant: Hex(0xAFBBCD),
+                Outline: Hex(0x778498),
+                OutlineVariant: Hex(0x303C4E),
                 Primary: primary,
                 OnPrimary: onPrimary,
-                SecondaryContainer: AlphaBlend(primary, 0.18, Hex(0x1C1B19)),
+                SecondaryContainer: AlphaBlend(primary, 0.18, Hex(0x161C26)),
                 OnSecondaryContainer: AdjustLightness(primary, 0.16),
                 Error: Hex(0xF08A84),
                 OnError: Hex(0x2B0B09));
@@ -178,18 +197,18 @@ public static class ParkTheme
 
         return new ParkColorScheme(
             IsDark: false,
-            Surface: Hex(0xF5F3EF),
-            Workspace: Hex(0xFAF9F6),
+            Surface: Hex(0xEDF1F8),
+            Workspace: Hex(0xF4F7FB),
             Card: Hex(0xFFFFFF),
-            ContainerHigh: Hex(0xEAE7E1),
-            ContainerHighest: Hex(0xDCD8D0),
-            OnSurface: Hex(0x1F1E1C),
-            OnSurfaceVariant: Hex(0x625E57),
-            Outline: Hex(0x827C72),
-            OutlineVariant: Hex(0xE0DCD4),
+            ContainerHigh: Hex(0xE4EAF2),
+            ContainerHighest: Hex(0xDAE1EB),
+            OnSurface: Hex(0x171717),
+            OnSurfaceVariant: Hex(0x555D69),
+            Outline: Hex(0x778498),
+            OutlineVariant: Hex(0xD3DBE7),
             Primary: primary,
             OnPrimary: onPrimary,
-            SecondaryContainer: AlphaBlend(primary, 0.14, Hex(0xF5F3EF)),
+            SecondaryContainer: AlphaBlend(primary, 0.14, Hex(0xEDF1F8)),
             OnSecondaryContainer: AdjustLightness(primary, -0.14),
             Error: Hex(0xB3261E),
             OnError: Hex(0xFFFFFF));
@@ -255,6 +274,8 @@ public static class ParkTheme
         return (Math.Max(la, lb) + 0.05) / (Math.Min(la, lb) + 0.05);
     }
 
+    internal static Color ShiftTone(Color c, double delta) => AdjustLightness(c, delta);
+
     private static Color AdjustLightness(Color c, double delta)
     {
         double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
@@ -300,6 +321,14 @@ public static class ParkTheme
 
 public static class ParkKit
 {
+    public static ProgressRing PageLoading() => new()
+    {
+        Width = 36, Height = 36, IsActive = true,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        IsHitTestVisible = false,
+    };
+
     public static TextBlock SerifHeader(string text, double size = 26) => new()
     {
         Text = text,
@@ -309,6 +338,20 @@ public static class ParkKit
         Foreground = ParkTheme.Current.OnSurface,
         TextWrapping = TextWrapping.Wrap,
     };
+
+    private static void ApplyButtonStateResources(
+        Button btn,
+        Brush pointerOverBg,
+        Brush pressedBg,
+        Brush foreground)
+    {
+        btn.Resources["ButtonBackgroundPointerOver"] = pointerOverBg;
+        btn.Resources["ButtonBackgroundPressed"] = pressedBg;
+        btn.Resources["ButtonForegroundPointerOver"] = foreground;
+        btn.Resources["ButtonForegroundPressed"] = foreground;
+        btn.Resources["ButtonBorderBrushPointerOver"] = ParkTheme.Current.OutlineVariant;
+        btn.Resources["ButtonBorderBrushPressed"] = ParkTheme.Current.OutlineVariant;
+    }
 
     public static Button PrimaryButton(string label, string? glyph = null, Action? onClick = null)
     {
@@ -328,11 +371,13 @@ public static class ParkKit
         {
             Content = sp,
             Background = c.Primary,
+            Foreground = c.OnPrimary,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(18, 8, 18, 8),
             MinHeight = 36,
         };
+        ApplyButtonStateResources(btn, c.PrimaryPointerOver, c.PrimaryPressed, c.OnPrimary);
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -358,11 +403,44 @@ public static class ParkKit
         {
             Content = sp,
             Background = bg,
+            Foreground = fg,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(14, 7, 14, 7),
             MinHeight = 34,
         };
+        ApplyButtonStateResources(
+            btn,
+            selected ? c.SecondaryContainerPointerOver : c.ContainerHighestPointerOver,
+            selected ? c.SecondaryContainerPressed : c.ContainerHighestPressed,
+            fg);
+        if (onClick is not null) btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    public static Button CompactIconButton(string glyph, string tooltip, Action? onClick = null, bool selected = false)
+    {
+        var c = ParkTheme.Current;
+        var fg = selected ? c.OnSecondaryContainer : c.OnSurfaceVariant;
+        var bg = selected ? c.SecondaryContainer : new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        var btn = new Button
+        {
+            Content = new FontIcon { Glyph = glyph, FontSize = 14, Foreground = fg },
+            Background = bg,
+            Foreground = fg,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 6, 7, 6),
+            MinWidth = 32,
+            MinHeight = 32,
+        };
+        ApplyButtonStateResources(
+            btn,
+            selected ? c.SecondaryContainerPointerOver : c.ContainerHighestPointerOver,
+            selected ? c.SecondaryContainerPressed : c.ContainerHighestPressed,
+            fg);
+        ToolTipService.SetToolTip(btn, tooltip);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, tooltip);
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -372,17 +450,72 @@ public static class ParkKit
         ((StackPanel)button.Content).Children.OfType<TextBlock>().Single().Text = text;
     }
 
-    public static void SetTonalButtonSelection(Button button, bool selected, string glyph)
+    public static void SetTonalButtonSelection(Button button, bool selected, string? glyph = null)
     {
         var colors = ParkTheme.Current;
         var foreground = selected ? colors.OnSecondaryContainer : colors.OnSurface;
         var content = (StackPanel)button.Content;
-        var icon = content.Children.OfType<FontIcon>().Single();
+        var icon = content.Children.OfType<FontIcon>().FirstOrDefault();
         var label = content.Children.OfType<TextBlock>().Single();
-        icon.Glyph = glyph;
-        icon.Foreground = label.Foreground = foreground;
+        if (icon is not null)
+        {
+            if (glyph is not null) icon.Glyph = glyph;
+            icon.Foreground = foreground;
+        }
+        label.Foreground = foreground;
         label.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium;
         button.Background = selected ? colors.SecondaryContainer : colors.ContainerHighest;
+        button.Foreground = foreground;
+        ApplyButtonStateResources(
+            button,
+            selected ? colors.SecondaryContainerPointerOver : colors.ContainerHighestPointerOver,
+            selected ? colors.SecondaryContainerPressed : colors.ContainerHighestPressed,
+            foreground);
+    }
+
+    public static Brush AcrylicSurfaceBrush(bool? forceDark = null)
+    {
+        var c = ParkTheme.Current;
+        if (ParkTheme.HighContrast) return c.ContainerHigh;
+        var dark = forceDark ?? c.IsDark;
+        try
+        {
+            var tint = dark ? ParkTheme.Hex(0x211F1C) : ParkTheme.Hex(0xF6F4F0);
+            return new AcrylicBrush
+            {
+                TintColor = tint,
+                TintOpacity = dark ? 0.78 : 0.84,
+                TintLuminosityOpacity = dark ? 0.72 : 0.85,
+                FallbackColor = tint,
+            };
+        }
+        catch
+        {
+            return c.ContainerHigh;
+        }
+    }
+
+    public static void FadeIn(UIElement element, double durationMs = 150)
+    {
+        try
+        {
+            if (!new UISettings().AnimationsEnabled) return;
+        }
+        catch { return; }
+
+        element.Opacity = 0.0;
+        var anim = new DoubleAnimation
+        {
+            From = 0.0,
+            To = 1.0,
+            Duration = TimeSpan.FromMilliseconds(durationMs),
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(anim, element);
+        Storyboard.SetTargetProperty(anim, "Opacity");
+        var sb = new Storyboard();
+        sb.Children.Add(anim);
+        sb.Begin();
     }
 
     public static Border RowGroupCard(string? sectionTitle, IEnumerable<UIElement> rows, string? footer = null)
@@ -448,7 +581,7 @@ public static class ParkKit
         return new Border { Child = outer };
     }
 
-    public static Border EmptyState(string iconGlyph, string title, string subtitle, Button? action = null)
+    public static Border EmptyState(string iconGlyph, string title, string? subtitle = null, Button? action = null)
     {
         var c = ParkTheme.Current;
         var sp = new StackPanel
@@ -486,16 +619,19 @@ public static class ParkKit
             TextAlignment = TextAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
         });
-        sp.Children.Add(new TextBlock
+        if (!string.IsNullOrWhiteSpace(subtitle))
         {
-            Text = subtitle,
-            FontFamily = ParkTheme.SansFont,
-            FontSize = 13,
-            Foreground = c.OnSurfaceVariant,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-        });
+            sp.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontFamily = ParkTheme.SansFont,
+                FontSize = 14,
+                Foreground = c.OnSurfaceVariant,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
         if (action is not null)
         {
             action.HorizontalAlignment = HorizontalAlignment.Center;

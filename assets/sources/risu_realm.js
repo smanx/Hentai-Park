@@ -52,12 +52,19 @@
     return /(?:\+18|🔞|\bnsfw\b)/i.test(text);
   }
 
-  function cardItem(card, base, requestedKind) {
+  function cardItem(link, base, requestedKind) {
     let url;
-    try { url = new URL(card.getAttribute('href'), base); } catch (_) { return null; }
+    try { url = new URL(link.getAttribute('href'), base); } catch (_) { return null; }
     if (url.hostname !== 'realm.risuai.net') return null;
     const match = /^\/character\/([A-Fa-f0-9-]{16,100})\/?$/.exec(url.pathname);
     if (!match) return null;
+    // 新版把整卡链接放在标题和封面旁边。只接受一条链接对应一个标题的父节点。
+    let card = link;
+    if (!link.querySelector('h2')) {
+      card = link.parentElement;
+      if (!card || card.querySelectorAll('a[href^="/character/"]').length !== 1 ||
+          card.querySelectorAll('h2').length !== 1) return null;
+    }
     const title = Park.html.text(card.querySelector('h2'));
     if (!title) return null;
     const tags = tagsOf(card);
@@ -77,7 +84,7 @@
       id: kind + ':' + match[1].toLowerCase(),
       title,
       url: url.href,
-      subtitle: body.slice(0, 512),
+      subtitle: body.slice(0, 512).replace(/[\uD800-\uDBFF]$/, ''),
       cover: safeImage(imageValue(card.querySelector('img')), base),
       authors: author.replace(/^By\s+/i, '').trim() ? [author.replace(/^By\s+/i, '').trim()] : [],
       tags,
@@ -165,8 +172,7 @@
     return url.href;
   }
 
-  async function jsonDownload(source, format, id) {
-    const text = await source.http.text(downloadUrl(format, id));
+  function jsonDownload(text) {
     if (text.length > 12 * 1024 * 1024) throw Park.error('PARSE', '酒馆资源过大');
     try { return JSON.parse(text); } catch (_) { throw Park.error('PARSE', '酒馆资源格式无效'); }
   }
@@ -211,7 +217,7 @@
     },
     key: 'risu_realm',
     name: 'RisuRealm',
-    version: '0.0.4',
+    version: '0.0.7',
     minAppVersion: '0.14.0',
     type: 'tavern',
     category: 'tavern',
@@ -251,13 +257,26 @@
     async tavernAsset(id) {
       const entry = identity(id);
       if (entry.kind === 'character') {
-        const data = await jsonDownload(this, 'json-v3', entry.id);
+        const response = await this.http.get(downloadUrl('json-v3', entry.id));
+        if (response.status === 400 && response.headers['content-type']?.includes('application/json')) {
+          const error = response.json();
+          if (error?.message === 'Invalid response from server') {
+            const expected = API + '/charx-v3/' + entry.id;
+            const {doc} = await html(this, SITE + '/character/' + entry.id);
+            const offered = [...doc.querySelectorAll('a[href]')].some(link => {
+              try { return new URL(link.getAttribute('href'), SITE).href === expected; }
+              catch (_) { return false; }
+            });
+            if (offered) return {kind: 'character', format: 'charx', url: expected};
+          }
+        }
+        const data = jsonDownload(this.http.ensureOk(response).body);
         if (!data || typeof data !== 'object' || !data.data || typeof data.data.name !== 'string') {
           throw Park.error('PARSE', '酒馆资源格式无效');
         }
         return {kind: 'character', format: 'json', data};
       }
-      const data = await jsonDownload(this, 'module-v1', entry.id);
+      const data = jsonDownload(await this.http.text(downloadUrl('module-v1', entry.id)));
       const book = data && data.data && data.data.character_book;
       if (!book || !Array.isArray(book.entries) || !book.entries.length) {
         throw Park.error('PARSE', '酒馆资源格式无效');

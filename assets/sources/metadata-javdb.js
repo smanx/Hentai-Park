@@ -1,5 +1,5 @@
 Park.register({
-  key: 'metadata-javdb', name: 'JavDB', version: '0.0.3', minAppVersion: '0.11.0',
+  key: 'metadata-javdb', name: 'JavDB', version: '0.0.6', minAppVersion: '0.11.0',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '作品资料与磁链', homepage: 'https://javdb.com/',
   domains: ['javdb.com'],
@@ -112,11 +112,18 @@ Park.register({
     if (doc.querySelector('.over18-modal.is-active')) {
       throw Park.error('CONFIRM_REQUIRED', '站点年龄确认未自动完成，请重试', { url: response.url || url });
     }
-    if (/^\s*window\.location\.href\s*=\s*['"]\/login['"];?\s*$/.test(response.body)) {
+    // 部分栏目只返回打开登录弹窗的指令。仅识别完整响应，不执行站点脚本。
+    if (/^\s*(?:window\.openAuthModal\s*\?\s*window\.openAuthModal\(\s*['"]signin['"]\s*\)\s*:\s*)?window\.location\.href\s*=\s*['"]\/login['"];?\s*$/.test(response.body)) {
       throw Park.error('LOGIN_REQUIRED', '需要登录', {url: new URL('/login', this.homepage).href});
     }
     if (doc.querySelector('form[action="/user_sessions"] input[type="password"]') && !doc.querySelector('.movie-list, .movie-panel-info')) {
       throw Park.error('LOGIN_REQUIRED', '需要登录', { url: response.url || url });
+    }
+    if (!doc.querySelector('.movie-panel-info, .movie-list, .empty-message')) {
+      const notices = doc.querySelectorAll('.notification.is-warning, .notification.is-danger, .message.is-warning, .message.is-danger, .alert-danger');
+      if ([...notices].some(node => /\blog\s*in\b.{0,40}\bview\b|(?:登入|登錄|登录).{0,16}(?:查看|觀看|观看)/i.test(Park.html.text(node).replace(/\s+/g, ' ')))) {
+        throw Park.error('LOGIN_REQUIRED', '需要登录', { url: new URL('/login', this.homepage).href });
+      }
     }
     return doc;
   },

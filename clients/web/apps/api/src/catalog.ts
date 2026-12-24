@@ -1,12 +1,14 @@
 // 将请求参数交给相应站点并缓存读取结果与游标。失败页只在内存中传递验证上下文。
 // 待恢复的站点账号和配置与宿主文件共享卷外密钥，按字段及站点隔离。
+import { isDeepStrictEqual } from 'node:util';
 import {volumeKey} from './data-key.js';
+import { matchLinks } from './link-patterns.js';
 // 站点验证的内部地址标记只随失败传递，在 API 边界换成当前会话的临时标识。
 import {verificationPage} from '@hentai-park/source-host';
 // 给重读游标留出打开入口和操作验证窗口的时间，普通分页仍按原有效期处理。
 import { verificationDurationMs } from './source-login.js';
 import {AlbumResources,type MediaAttachment} from './album-resource.js';
-import {mkdir,readFile,writeFile} from 'node:fs/promises';
+
 import {dirname,join} from 'node:path';
 import {albumItem,mergeAlbum,type AlbumScope} from './album.js';
 import {articleDocument,type ArticleDocument} from './article.js';
@@ -69,11 +71,22 @@ function retainFailedPage(error: unknown, cursor: { expires: number } | undefine
   throw error;
 }
 
+type ReverseCursor = {
+  source: string;
+  sessionId: string;
+  artifact: string;
+  pending: Row[];
+  continuation?: unknown;
+  identities: string[];
+  expires: number;
+  result?: { items: Row[]; page: { limit: number; nextCursor: string | null }; sources: Row[] };
+};
+
 export class SourceCatalog {
   private readonly detailThumbnails=new Map<string,Row[]>();
   private readonly detailImages=new Map<string,Array<{url:string;thumbnail?:string}>>();
   private readonly sourceControllers=new Map<string,AbortController>();
-  private readonly browseInflight=new Map<string,Promise<CatalogPage>>();
+  private readonly browseRequests=new SharedRequests<CatalogPage>();
   private readonly channelPostsCache=new Map<string,{source:string;post:Row;target:string;expires:number}>();
   private readonly parsedPosts=new WeakSet<object>();
   private readonly postContexts=new WeakMap<object,string>();
@@ -82,7 +95,8 @@ export class SourceCatalog {
   private readonly covers=new Map<string,{url:string;expires:number}>();
   private readonly voiceCursors=new Map<string,{source:string;workId:string;directoryId:string;page:number;offset:number;upstream?:string;pending:Row[];hasNext:boolean;expires:number;limit:number;artifact:string;result?:Record<string,unknown>}>();
   private readonly requests=new SharedRequests<Row>();
-  private readonly reverseCursors = new Map<string,{source:string;sessionId:string;artifact:string;pending:Row[];continuation?:unknown;expires:number;result?:{items:Row[];page:{limit:number;nextCursor:string|null};sources:Row[]}}>();
+  private readonly details = new SharedRequests<{ work: Row; raw: Row }>();
+  private readonly reverseCursors = new Map<string, ReverseCursor>();
   private readonly restoringPrivate = new Map<string,Promise<void>>();
   private readonly coverAuthorizations = new Map<string, string>();
   private readonly authorizations = new Map<string, { source: string; resourceKey: string; sessionId: string; artifact:string;coverKey?:string;url: string|undefined; domains: string[]; expires: number; hls?:InlineHls;mediaContext?:string;scope?:'session';playlist?:boolean;attachment?:MediaAttachment;issued?:boolean;image?:boolean;cachedToken?:string;cachedTokenExpires?:number;candidates?:MediaCandidate[]; refresh?: (signal?:AbortSignal) => Promise<string|{url:string;hls?:InlineHls;mediaContext?:string}> }>();
@@ -90,10 +104,22 @@ export class SourceCatalog {
   private readonly catalogCursors = new Map<string,{fingerprint:string;page:number;offset:number;upstream?:string;done:boolean;pending:CatalogPending[];seen:string[];expires:number;result?:CatalogPage}>();
   private readonly discoveryCache = new Map<string, { at: number; result: { shelves: Row[]; items: Row[]; sources: Row[] } }>();
   private readonly tagDictCache = new Map<string, { updatedAt: string; tags: Record<string, string> }>();
-  private readonly cacheDirectory: string;
+  private discoveryEpoch = randomBytes(24).toString('hex');
+  private readonly sourceEpochs = new Map<string, string>();
+
+  // Never expose a cookie, session identifier or credential to persistent browser storage.
+  homeScope(source: string, session: string) {
+    return createHash('sha256').update(JSON.stringify([this.discoveryEpoch, this.sourceEpochs.get(source), source, session])).digest('hex');
+  }
+
+  invalidateHome(source?: string) {
+    if (source) this.sourceEpochs.set(source, randomBytes(24).toString('hex'));
+    else this.discoveryEpoch = randomBytes(24).toString('hex');
+    this.discoveryCache.clear();
+  }
   private readonly albumResources:AlbumResources;
   readonly webPlayers?:ControlledWebPlayers;
-  constructor(private readonly db: AppDatabase, readonly host: CatalogHost,private readonly browser?:BrowserWorker,private readonly sourceOrder:ReadonlyMap<string,number>=new Map()) {const baseDir=db.path===':memory:'?(process.env.DATA_DIR??'test/album-resources'):dirname(db.path);this.cacheDirectory=join(baseDir,'cache');this.albumResources=new AlbumResources(join(baseDir,'album-cache'),()=>{const row=db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('cacheLimitMb');return (row?Number(JSON.parse(String(row.value_json))):1024)*1024*1024;});if(browser)this.webPlayers=new ControlledWebPlayers(browser,host);}
+  constructor(private readonly db: AppDatabase, readonly host: CatalogHost,private readonly browser?:BrowserWorker,private readonly sourceOrder:ReadonlyMap<string,number>=new Map()) {const baseDir=db.path===':memory:'?(process.env.DATA_DIR??'test/album-resources'):dirname(db.path);this.albumResources=new AlbumResources(join(baseDir,'album-cache'),()=>{const row=db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('cacheLimitMb');return (row?Number(JSON.parse(String(row.value_json))):1024)*1024*1024;});if(browser)this.webPlayers=new ControlledWebPlayers(browser,host);}
   private registered(source: string) { const record = this.host.registry.get(source); const persisted=this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(source); if (!record || !record.enabled || persisted?.enabled===0) throw fail('CONFIG', 409); return record; }
   manifest(source: string) { return this.registered(source).manifest; }
   async invoke(source: string, method: string, params?: unknown, signal?: AbortSignal, deadlineAt?: number) {
@@ -103,7 +129,8 @@ export class SourceCatalog {
     active.throwIfAborted();
     const capability=operationCapability(method);if(!capability||record.manifest.capabilities?.[capability] !== true) throw fail('UNSUPPORTED', 422);
     const searchDeadlineAt = method === 'search' || method === 'metadataSearch' ? deadlineAt : undefined;
-    const timeoutMs = deadlineAt === undefined || searchDeadlineAt !== undefined ? 30_000 : Math.max(1, deadlineAt - Date.now());
+    const operationTimeout = method === 'reverseSearch' || method === 'reverseSearchMore' ? 120_000 : 30_000;
+    const timeoutMs = deadlineAt === undefined || searchDeadlineAt !== undefined ? operationTimeout : Math.max(1, deadlineAt - Date.now());
     try { const result=await this.host.invoke(record.manifest, record.packagePath, method, params, { signal:active, timeoutMs, searchDeadlineAt });active.throwIfAborted();if(this.registered(source).packagePath!==record.packagePath)throw fail('CONFIG',409);return result; }
     catch (error) {
       active.throwIfAborted();
@@ -148,9 +175,9 @@ export class SourceCatalog {
     const value = {...object(input)}, manifest = this.manifest(source); if (value.source !== undefined && value.source !== source) throw fail('PARSE');
     // The native WorkItem uses the first coverImages entry when cover is absent.
     if (!value.cover && Array.isArray(value.coverImages) && value.coverImages.length) value.cover = typeof value.coverImages[0] === 'string' ? value.coverImages[0] : object(value.coverImages[0]).url;
-    const id = text(value.id ?? value.workId, 'id', 512);const previous=this.db.db.prepare('SELECT metadata_json,cover,summary,source_url,media_kind,category FROM works WHERE source=? AND work_id=?').get(source,id);if(value.cover==='')this.covers.delete(workIdentityKey({source,id}));if(typeof value.cover==='string'&&value.cover){for(const [key,entry]of this.covers)if(entry.expires<Date.now())this.covers.delete(key);if(this.covers.size>=5000)this.covers.delete(this.covers.keys().next().value!);this.covers.set(workIdentityKey({source,id}),{url:value.cover,expires:Date.now()+30*60_000});}const title = text(value.title, 'title');
+    const id = text(value.id ?? value.workId, 'id', 512);const previous=this.db.db.prepare('SELECT metadata_json,cover,summary,source_url,media_kind,category FROM works WHERE source=? AND work_id=?').get(source,id);if(value.cover==='')this.covers.delete(workIdentityKey({source,id}));if(typeof value.cover==='string'&&value.cover){const now=Date.now();if(this.covers.size>=5000){for(const [key,entry]of this.covers)if(entry.expires<now)this.covers.delete(key);while(this.covers.size>=5000)this.covers.delete(this.covers.keys().next().value!);}this.covers.set(workIdentityKey({source,id}),{url:value.cover,expires:now+30*60_000});}const title = text(value.title, 'title');
     const flags=manifest.capabilities??{};const snapshot:CapabilitySnapshot&CapabilitySet={...flags,feed:flags.feed===true,search:flags.search===true,detail:flags.detail===true,chapter:flags.chapter===true||flags.textChapter===true,videos:flags.videos===true,webVideo:flags.webVideo===true,reverseSearch:flags.reverseSearch===true,subscription:flags.subscription===true,ranking:flags.rankings===true,metadata:flags.metadataSearch===true||flags.metadataDetail===true,comments:flags.comments===true,album:flags.album===true,subscriptionUpdates:flags.subscriptionUpdates===true,postShortVideos:manifest.postShortVideos===true,metadataOnly:manifest.metadataOnly===true,reverseSearchOnly:manifest.reverseSearchOnly===true,rankingOnly:manifest.rankingOnly===true,capturedAt:new Date().toISOString(),sourceVersion:manifest.version};const kind = String(value.mediaKind ?? previous?.media_kind ?? manifest.type); if (!sourceContract.mediaKinds.includes(kind as never)) throw fail('PARSE');
-    const metadata:Row={...(previous?JSON.parse(String(previous.metadata_json??'{}')):{}),...publicMetadata(value)};if(value.tags!==undefined){if(!Array.isArray(value.tags)||value.tags.length>1000)throw fail('PARSE');const tags:WorkTag[]=[];for(const raw of value.tags){if(typeof raw==='string'){tags.push({label:text(raw,'tag'),source,keyword:raw});continue;}const group=object(raw);const members=Array.isArray(group.tags)?group.tags:[group];for(const member of members){const item=typeof member==='string'?{name:member}:object(member);const label=text(item.name??item.label,'tag.label');const keyword=item.keyword===undefined?undefined:item.keyword===''?'':text(item.keyword,'tag.keyword',512);const filters=item.filters&&typeof item.filters==='object'&&!Array.isArray(item.filters)?item.filters as WorkTag['filters']:undefined;const searchTerm = typeof item.searchTerm === 'string' && item.searchTerm.trim() && item.searchTerm.length <= 512 && !/[\u0000-\u001f\u007f]/.test(item.searchTerm) ? item.searchTerm : undefined;tags.push({label,source,keyword,searchTerm,namespace:typeof group.namespace==='string'?group.namespace:undefined,filters});}}metadata.tags=tags;}
+    const metadata:Row={...(previous?JSON.parse(String(previous.metadata_json??'{}')):{}),...publicMetadata(value)};if(value.tags!==undefined){if(!Array.isArray(value.tags)||value.tags.length>1000)throw fail('PARSE');const tags:WorkTag[]=[];for(const raw of value.tags){if(typeof raw==='string'){tags.push({label:text(raw,'tag'),source,keyword:raw});continue;}const group=object(raw);const members=Array.isArray(group.tags)?group.tags:[group];for(const member of members){const item=typeof member==='string'?{name:member}:object(member);const label=text(item.name??item.label,'tag.label');const keyword=item.keyword===undefined?undefined:item.keyword===''?'':text(item.keyword,'tag.keyword',512);const filters=item.filters&&typeof item.filters==='object'&&!Array.isArray(item.filters)?item.filters as WorkTag['filters']:undefined;const searchTerm = typeof item.searchTerm === 'string' && item.searchTerm.trim() && item.searchTerm.length <= 512 && !/[\u0000-\u001f\u007f]/.test(item.searchTerm) ? item.searchTerm : undefined;tags.push({label,source,keyword,searchTerm,groupLabel:Array.isArray(group.tags)&&typeof group.label==='string'?group.label:undefined,count:typeof item.count==='number'&&Number.isSafeInteger(item.count)&&item.count>=0?item.count:undefined,namespace:typeof group.namespace==='string'?group.namespace:undefined,filters});}}metadata.tags=tags;}
     if (value.tags !== undefined) {
       for (const [key, limit] of [['tagSearchMaxTerms', 1000], ['tagSearchMaxLength', 512]] as const) {
         const max = value[key];
@@ -172,7 +199,50 @@ export class SourceCatalog {
   }
   work(source: string, id: string): Row { const row = this.db.db.prepare('SELECT * FROM works WHERE source=? AND work_id=?').get(source,id); if (!row) throw fail('NOT_FOUND',404); return { ...JSON.parse(String(row.metadata_json ?? '{}')), source,workId:id,title:row.title,cover:row.cover,mediaKind:row.media_kind,category:row.category,summary:row.summary,sourceUrl:row.source_url,capabilities:JSON.parse(String(row.capability_json)),version:row.version,sourceVersion:row.source_version,updatedAt:row.updated_at,contentUpdatedAt:row.content_updated_at??null }; }
   presentWork(work:Row,sessionId:string):Row {const source=String(work.source),id=String(work.workId);const record=this.host.registry.get(source);const saved=this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(source);if(!record?.enabled||saved?.enabled===0)return {...work,cover:undefined};const stored=this.covers.get(workIdentityKey({source,id}));const url=stored&&stored.expires>Date.now()?stored.url:typeof work.cover==='string'?work.cover:undefined;if(!url&&work.coverAvailable!==true)return {...work,cover:undefined};const refresh=async()=>{if(work.presentation==='post'){const post=await this.reloadPost(source,id);const first=(post.media as Row[])[0];const preview=first?.preview??(first?.type==='image'?first.url:undefined);if(typeof preview!=='string')throw fail('NOT_FOUND',404);return preview;}await this.detail(source,id);const latest=this.covers.get(workIdentityKey({source,id}))?.url??this.work(source,id).cover;if(typeof latest!=='string'||!latest)throw fail('NOT_FOUND',404);return latest;};return {...work,cover:undefined,coverAuthorization:this.coverAuthorization(source,'cover:'+workIdentityKey({source,id}),url,sessionId,refresh)};}
-  async detail(source:string,workId:string,signal?:AbortSignal){return this.requests.run('detail:'+JSON.stringify([source,workId]),active=>this.loadDetail(source,workId,active),signal);}
+  async detail(source: string, workId: string, signal?: AbortSignal, sessionId?: string, visible?: (items: Row[]) => Row[]) {
+    const { work, raw } = await this.details.run(JSON.stringify([source, workId]),
+      active => this.loadDetail(source, workId, active), signal);
+    if (!sessionId) return work;
+    // Only the upstream request is shared. Signed covers never enter persisted metadata
+    // or cross sessions, and viewing a shelf does not overwrite the listed works.
+    const cards = (input: unknown) => {
+      if (!Array.isArray(input)) return [];
+      const items: Row[] = [];
+      for (const entry of input) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const row = entry as Row;
+        const id = row.workId ?? row.id;
+        if (typeof id !== 'string' || !id.trim() || id.length > 512 || (row.source != null && row.source !== source)) continue;
+        const first = Array.isArray(row.coverImages) ? row.coverImages[0] : undefined;
+        const cover = row.cover || (typeof first === 'string' ? first : first?.url);
+        const card: Row = {
+          source, workId: id, title: typeof row.title === 'string' && row.title.trim() ? row.title : id,
+          mediaKind: row.mediaKind || work.mediaKind, category: row.category || work.category,
+          capabilities: work.capabilities, coverBlurred: row.coverBlurred === true,
+          coverAspect: typeof row.coverAspect === 'number' ? row.coverAspect : undefined,
+          previewOnly: row.previewOnly === true,
+        };
+        for (const field of ['authors', 'tags', 'badge', 'duration', 'subtitle', 'workCode']) {
+          if (row[field] != null) card[field] = publicContentValue(row[field]);
+        }
+        if (typeof cover === 'string' && cover.trim()) {
+          card.coverAuthorization = this.coverAuthorization(source, 'cover:' + workIdentityKey({source, id}), cover, sessionId);
+        }
+        items.push(card);
+      }
+      return visible ? visible(items) : items;
+    };
+    const result = {...work};
+    for (const key of ['series', 'related']) {
+      if (Array.isArray(raw[key])) result[key] = cards(raw[key]);
+    }
+    if (Array.isArray(raw.relatedSections)) {
+      result.relatedSections = raw.relatedSections.map(section => ({
+        title: typeof section?.title === 'string' ? section.title : '', items: cards(section?.items),
+      }));
+    }
+    return result;
+  }
   private async loadDetail(source: string, workId: string, signal?: AbortSignal) {
     const manifest=this.manifest(source);const raw=object(await this.invoke(source,manifest.metadataOnly?'metadataDetail':'detail',{id:workId},signal));
     if (raw.id !== undefined && raw.id !== workId) throw fail('PARSE');
@@ -215,7 +285,7 @@ export class SourceCatalog {
       db.exec('ROLLBACK');
       throw error;
     }
-    return this.work(source,workId);
+    return { work: this.work(source,workId), raw };
   }
   async voiceDirectory(source:string,workId:string,directoryId:string|undefined,cursor:string|undefined,limit:number,signal?:AbortSignal){
     const root=object(this.work(source,workId).voiceRoot);const directory=directoryId??text(root.id,'voiceRoot.id',512);const artifact=this.registered(source).packagePath;
@@ -226,7 +296,7 @@ export class SourceCatalog {
       const raw = object(await this.invoke(source, 'voiceDirectory', {
         id: workId, directoryId: directory, page: state.page, cursor: state.upstream,
       }, signal).catch(error => retainFailedPage(error, prior)));
-      if(!Array.isArray(raw.items)||raw.items.length>1000)throw fail('PARSE');const seen=new Set<string>();for(const value of raw.items){const node=object(value);const id=text(node.id,'node.id',512);if(seen.has(id))throw fail('PARSE');seen.add(id);const title=text(node.name??node.title??node.id,'node.title');const nodeType=text(node.type,'node.type',32);if(!['directory','audio','video','subtitle','image','script','other'].includes(nodeType))throw fail('PARSE');if(node.subtitleIds!==undefined&&(!Array.isArray(node.subtitleIds)||node.subtitleIds.length>50||node.subtitleIds.some(value=>typeof value!=='string'||!value)))throw fail('PARSE');state.pending.push({source,workId,chapterId:id,title,nodeType,version:1,subtitleIds:node.subtitleIds,subtitleLanguage:node.subtitleLanguage});}state.page++;state.hasNext=raw.hasNext===true;state.upstream=typeof raw.cursor==='string'?raw.cursor:undefined;}
+      if(!Array.isArray(raw.items)||raw.items.length>1000)throw fail('PARSE');const seen=new Set<string>();for(const value of raw.items){const node=object(value);const id=text(node.id,'node.id',512);if(seen.has(id))throw fail('PARSE');seen.add(id);const title=text(node.name??node.title??node.id,'node.title');const nodeType=text(node.type,'node.type',32);if(!['directory','audio','video','subtitle','image','script','other'].includes(nodeType))throw fail('PARSE');if(node.subtitleIds!==undefined&&(!Array.isArray(node.subtitleIds)||node.subtitleIds.length>50||node.subtitleIds.some(value=>typeof value!=='string'||!value)))throw fail('PARSE');state.pending.push({source,workId,chapterId:id,title,nodeType,version:1,subtitleIds:node.subtitleIds,subtitleLanguage:node.subtitleLanguage,voiceLanguageStatus:typeof node.voiceLanguageStatus==="string"?node.voiceLanguageStatus:undefined});}state.page++;state.hasNext=raw.hasNext===true;state.upstream=typeof raw.cursor==='string'?raw.cursor:undefined;}
     const items=state.pending.splice(0,limit);const baseOffset=state.offset;state.offset+=items.length;this.db.db.exec('BEGIN IMMEDIATE');try{for(const [idx,node] of items.entries())if(node.nodeType!=='directory')this.db.db.prepare('INSERT INTO chapters(source,work_id,chapter_id,title,sort,node_type,node_metadata_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,work_id,chapter_id) DO UPDATE SET title=excluded.title,sort=excluded.sort,node_type=excluded.node_type,node_metadata_json=excluded.node_metadata_json').run(source,workId,String(node.chapterId),String(node.title),baseOffset+idx,String(node.nodeType),JSON.stringify({directoryId:directory,subtitleIds:node.subtitleIds??[],subtitleLanguage:node.subtitleLanguage}));this.db.db.exec('COMMIT');}catch(error){this.db.db.exec('ROLLBACK');throw error;}
     let nextCursor:string|null=null;if(state.pending.length||state.hasNext){if(this.voiceCursors.size>=1000)throw fail('RATE_LIMITED',429);nextCursor=randomBytes(24).toString('base64url');this.voiceCursors.set(nextCursor,state);}
     for(const node of items){const saved=this.db.db.prepare('SELECT * FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,String(node.chapterId));if(saved)Object.assign(node,{version:saved.version,sort:saved.sort,readState:saved.read_state,pageProgress:saved.page_progress,videoPosition:saved.video_position,duration:saved.duration});else delete node.version;}const result={items,directoryId:directory,page:{limit,nextCursor}};if(prior)prior.result=result;return result;
@@ -261,7 +331,7 @@ export class SourceCatalog {
 
   private authorization(source: string, resourceKey: string, url: string|undefined, sessionId: string, refresh?: () => Promise<string|{url:string;hls?:InlineHls;mediaContext?:string}>, hls?:InlineHls,image=false,mediaContext?:string,attachment?:MediaAttachment,playlist=false,scope?:'session') {
     const manifest = this.manifest(source); const domains = [...new Set([...manifest.domains,...(manifest.media?.domains ?? []),...(manifest.imageNetwork?.domains ?? [])])];
-    if(this.authorizations.size>=8192){const now=Date.now();for (const [key, value] of this.authorizations) if (value.expires < now) this.forgetAuthorization(key);}
+    if(this.authorizations.size>=8192){const now=Date.now();for (const [key, value] of this.authorizations) if (value.expires < now) this.forgetAuthorization(key);while(this.authorizations.size>=8192)this.forgetAuthorization(this.authorizations.keys().next().value!);}
     const authorizationId = randomBytes(24).toString('base64url'); this.authorizations.set(authorizationId,{source,resourceKey,url,domains,sessionId,artifact:this.registered(source).packagePath,expires:Date.now()+60*60_000,refresh,hls,image,mediaContext,attachment,playlist,scope});
     return { source,resourceKey,authorizationId,...(image?{directUrl:'/api/v1/media/direct/'+authorizationId}:{}) };
   }
@@ -285,6 +355,7 @@ export class SourceCatalog {
   revokeSession(sessionId: string) {this.webPlayers?.revoke(sessionId);void this.albumResources.closeSession(sessionId).catch(()=>{});for(const [key,value]of this.channelPostsCache)if(key.startsWith(JSON.stringify([sessionId]).slice(0,-1)+','))this.channelPostsCache.delete(key);for(const [key,value]of this.reverseCursors)if(value.sessionId===sessionId)this.reverseCursors.delete(key); for (const [key,value] of this.authorizations) if (value.sessionId === sessionId) this.forgetAuthorization(key); }
   async close(){for(const controller of this.sourceControllers.values())controller.abort();await this.albumResources.close();}
   async revokeSource(source:string, preserveReadCursors = false){
+    this.invalidateHome(source);
     this.sourceControllers.get(source)?.abort();this.sourceControllers.set(source,new AbortController());const closing=[this.webPlayers?.revokeSource(source),this.albumResources.closeSource(source)];
     for(const [key,value]of this.authorizations)if(value.source===source)this.forgetAuthorization(key);for(const [key,value]of this.channelPostsCache)if(value.source===source)this.channelPostsCache.delete(key);for(const [key,value]of this.reverseCursors)if(value.source===source)this.reverseCursors.delete(key);if(!preserveReadCursors)for(const [key,value]of this.voiceCursors)if(value.source===source)this.voiceCursors.delete(key);
     const belongs=(key:string)=>{try{return JSON.parse(key)[0]===source;}catch{return false;}};for(const key of this.detailThumbnails.keys())if(belongs(key))this.detailThumbnails.delete(key);for(const key of this.detailImages.keys())if(belongs(key))this.detailImages.delete(key);for(const key of this.articles.keys())if(belongs(key))this.articles.delete(key);for(const key of this.covers.keys())if(belongs(key))this.covers.delete(key);for(const [key,value]of this.albumCursors)if(belongs(value.fingerprint))this.albumCursors.delete(key);for(const key of this.tagDictCache.keys())if(key.startsWith(source+':'))this.tagDictCache.delete(key);this.discoveryCache.clear();
@@ -292,13 +363,18 @@ export class SourceCatalog {
     if (!preserveReadCursors) { this.cursors.clear(); this.catalogCursors.clear(); }
     await Promise.all(closing);
   }
-  async reader(source: string, workId: string, chapterId: string, sessionId: string, signal?: AbortSignal) {
+  async reader(source: string, workId: string, chapterId: string, sessionId: string, signal?: AbortSignal, preferOffline = false) {
     if(!this.db.db.prepare('SELECT 1 FROM works WHERE source=? AND work_id=?').get(source,workId)||!this.db.db.prepare('SELECT 1 FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId))await this.detail(source,workId,signal);
-    const work = this.work(source,workId); const manifest = this.manifest(source); const identity = {id:workId,chapterId,episodeId:chapterId}; const resourceKey = `chapter:${chapterIdentityKey({source,workId,chapterId})}`;
+    const work = this.work(source,workId); const identity = {id:workId,chapterId,episodeId:chapterId}; const resourceKey = `chapter:${chapterIdentityKey({source,workId,chapterId})}`;
     const chapter = this.db.db.prepare('SELECT * FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId); if (!chapter) throw fail('NOT_FOUND',404);
     const completedDownload = this.db.db.prepare("SELECT task_id FROM download_tasks WHERE source=? AND work_id=? AND chapter_id=? AND status='completed' ORDER BY updated_at DESC LIMIT 1").get(source,workId,chapterId) as Row | undefined;
     const partialDownload = !completedDownload ? this.db.db.prepare("SELECT task_id FROM download_tasks WHERE source=? AND work_id=? AND chapter_id=? AND status IN ('running','paused','queued') AND completed_count>0 ORDER BY updated_at DESC LIMIT 1").get(source,workId,chapterId) as Row | undefined : undefined;
     const base = {source,workId,chapterId,title:chapter.title,workTitle:work.title,category:work.category,mediaKind:chapter.node_type==='video'?'video':chapter.node_type==='audio'?'voice':!chapter.node_type&&work.mediaKind==='voice'&&work.voiceMediaForm==='videoOnly'?'video':work.mediaKind,version:chapter.version,pageProgress:chapter.page_progress,videoPosition:chapter.video_position,duration:chapter.duration,textOffset:chapter.text_offset??0,...(completedDownload?{offlineTaskId:String(completedDownload.task_id)}:{}),...(partialDownload?{partialOfflineTaskId:String(partialDownload.task_id)}:{})};
+    // The browser reads the existing authenticated offline endpoint before requesting any upstream resources.
+    if (preferOffline && completedDownload && work.category !== 'live') {
+      return {...base, offlineCandidate: true};
+    }
+    const manifest = this.manifest(source);
     if (manifest.metadataOnly) throw fail('UNSUPPORTED',422);
     if(chapter.node_type==='other')throw fail('UNSUPPORTED',422);
     if(chapter.node_type&&['image','script','subtitle'].includes(String(chapter.node_type))){const resource=object(await this.invoke(source,'voiceResource',{id:workId,nodeId:chapterId,chapterId},signal));const url=text(resource.url,'resource.url',8192);if(chapter.node_type==='image')return {...base,mediaKind:'comic',pages:[{index:0,mediaAuthorization:this.authorization(source,resourceKey,url,sessionId,undefined,undefined,true)}]};if(!this.host.fetchResource)throw fail('UNSUPPORTED',422);const response=await this.host.fetchResource(source,url,{signal});if(!response.ok)throw fail('NETWORK');const reader=response.body?.getReader();const chunks:Uint8Array[]=[];let size=0;try{if(reader)for(;;){const next=await reader.read();if(next.done)break;size+=next.value.length;if(size>2_000_000)throw fail('PARSE');chunks.push(next.value);}}finally{await reader?.cancel().catch(()=>{});}return {...base,mediaKind:'article',content:Buffer.concat(chunks).toString('utf8')};}
@@ -392,20 +468,18 @@ export class SourceCatalog {
   }
   async browse(input:{source:string;feed?:string;link?:string;filters?:Record<string,unknown>;cursor?:string;limit:number},signal?:AbortSignal) {
     const manifest=this.manifest(input.source);if(!manifest.capabilities?.feed)throw fail('UNSUPPORTED',422);const key=input.feed??manifest.defaultFeed??manifest.feeds?.[0]?.key;
-    const feed=manifest.feeds?.find(value=>value.key===key);if(!key||(manifest.feeds?.length&&!feed))throw fail('BAD_REQUEST',400);const {filters,common}=normalizeFilters(input.filters,feed?.commonFilters);
+    const feed=manifest.feeds?.find(value=>value.key===key);if(!key||(manifest.feeds?.length&&!feed))throw fail('BAD_REQUEST',400);const {filters,common}=normalizeFilters(input.filters,feed?.commonFilters,feed?.options);
     if(input.link){let url:URL;try{url=new URL(input.link);}catch{throw fail('BAD_REQUEST',400);}if(url.protocol!=='https:'||url.username||url.password||url.port||!manifest.domains.some(d=>url.hostname===d||url.hostname.endsWith('.'+d)))throw fail('BAD_REQUEST',400);}
     const fingerprint=createHash('sha256').update(JSON.stringify(['feed',input.link,input.source,manifest.version,this.registered(input.source).packagePath,key,filters,common,input.limit])).digest('hex');
     const budget = 20_000, deadlineAt = Date.now() + budget;
-    const timeout = AbortSignal.timeout(budget), active = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const load=()=>this.catalogPage(fingerprint,input.cursor,input.limit,(page,_offset,cursor)=>input.link
-      ? this.invoke(input.source,'searchLink',{url:input.link,page,cursor},active,deadlineAt)
-      : this.invoke(input.source,'feed',{key,page,cursor,options:filters,...(common===undefined?{}:{common})},active,deadlineAt),value=>{const item=this.persistWork(input.source,value,{method:input.link?'searchLink':'feed',params:input.link?{url:input.link}:{key,options:filters,...(common===undefined?{}:{common})}});return {item,identity:JSON.stringify([item.source,item.workId])};},true);
-    if(input.cursor!==undefined)return load();
-    const pending=this.browseInflight.get(fingerprint);
-    if(pending)return pending;
-    const shared=load().finally(()=>this.browseInflight.delete(fingerprint));
-    this.browseInflight.set(fingerprint,shared);
-    return shared;
+    const load=(runSignal?:AbortSignal)=>{
+      const timeout = AbortSignal.timeout(budget), active = runSignal ? AbortSignal.any([runSignal, timeout]) : timeout;
+      return this.catalogPage(fingerprint,input.cursor,input.limit,(page,_offset,cursor)=>input.link
+        ? this.invoke(input.source,'searchLink',{url:input.link,page,cursor},active,deadlineAt)
+        : this.invoke(input.source,'feed',{key,page,cursor,options:filters,...(common===undefined?{}:{common})},active,deadlineAt),value=>{const item=this.persistWork(input.source,value,{method:input.link?'searchLink':'feed',params:input.link?{url:input.link}:{key,options:filters,...(common===undefined?{}:{common})}});return {item,identity:JSON.stringify([item.source,item.workId])};},true);
+    };
+    if(input.cursor!==undefined)return load(signal);
+    return this.browseRequests.run('browse:'+fingerprint,active=>load(active),signal);
   }
   private rankingBoard(source:string,board:string){const manifest=this.manifest(source);const declaration=manifest.rankings?.find(value=>value.key===board);if(!manifest.capabilities?.rankings||!declaration)throw fail('UNSUPPORTED',422);return {manifest,declaration};}
   async rankingOptions(source:string,board:string,signal?:AbortSignal){const {declaration}=this.rankingBoard(source,board);const declared=Array.isArray(declaration.options)?declaration.options:[];const raw=declared.some(o=>object(o).dynamic===true)?await this.invoke(source,'rankings',{board,queryOptions:true},signal):declared;if(!Array.isArray(raw)||raw.length>128)throw fail('PARSE');return {items:raw.flatMap(value=>{const item=object(value);const key=text(item.key,'key',128),label=text(item.label,'label',256);const optType=typeof item.type==='string'?item.type:'select';if(optType!=='select')return [];if(!Array.isArray(item.values)||item.values.length>500)throw fail('PARSE');const values=item.values.map(v=>{const option=object(v);if(typeof option.value!=='string'&&typeof option.value!=='number')throw fail('PARSE');return {value:option.value,label:text(option.label,'label',256)};});return [{key,label,default:item.default,values}];})};}
@@ -477,7 +551,7 @@ export class SourceCatalog {
     const maxRounds = prior?.retry ? 1 : 20;
     let rounds=0;while(state.pending.length<input.limit&&state.sources.some(value=>!value.done)&&rounds++<maxRounds){
       const batch:Array<SearchState['sources'][number]>=[];for(let scanned=0;scanned<state.sources.length&&batch.length<4;scanned++){const index=state.turn++%state.sources.length;const value=state.sources[index]!;if(!value.done)batch.push(value);}
-      const results=await Promise.all(batch.map(async entry=>{try{const manifest=this.manifest(entry.source);const {filters,common}=normalizeFilters(input.filters,manifest.searchCommonFilters);
+      const results=await Promise.all(batch.map(async entry=>{try{const manifest=this.manifest(entry.source);const {filters,common}=normalizeFilters(input.filters,manifest.searchCommonFilters,manifest.searchFilters);
         const method = (input.scope === 'metadata' && !manifest.metadataOnly) || !manifest.capabilities?.search ? 'metadataSearch' : 'search';
         const context=method==='metadataSearch' && input.category ? {category:input.category} : {};
         const rawResult=await this.invoke(entry.source,method,{keyword:entry.keyword,scope:input.scope,...context,page:entry.page,cursor:entry.cursor,filters,...(common===undefined?{}:{common})},active,searchDeadlineAt);const raw=Array.isArray(rawResult)?{items:rawResult,hasNext:false}:object(rawResult);const items=Array.isArray(raw.items)?raw.items:Array.isArray(raw.sections)?raw.sections.flatMap(section=>object(section).items??[]):undefined;if(!items||items.length>10000)throw fail('PARSE');entry.done=raw.hasNext!==true;entry.page++;entry.cursor=typeof raw.cursor==='string'?raw.cursor:undefined;return {entry,items,locator:{method,params:{keyword:entry.keyword,scope:input.scope,filters,...(common===undefined?{}:{common})}}};}catch(error){if(signal?.aborted)throw error;entry.done=true;return {entry,error};}}));
@@ -550,25 +624,16 @@ export class SourceCatalog {
   }
   async discovery(source?:string,signal?:AbortSignal,category?:string,categories?:string[],forceRefresh=false){
     const records=this.host.registry.list().filter(value=>value.enabled&&value.manifest.capabilities?.feed&&(!source||value.source===source)&&(!category||value.manifest.category===category)&&(categories===undefined||categories.includes(value.manifest.category))&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(value.source)?.enabled!==0);
-    const cacheKey=JSON.stringify([source??null,category??null,categories?.slice().sort()??null,records.map(r=>[r.source,r.manifest.version]).sort()]);
-    if(!forceRefresh){
-      const mem=this.discoveryCache.get(cacheKey);
-      if(mem&&Date.now()-mem.at<10*60_000)return mem.result;
-      if(!source&&this.db.path!==':memory:'){
-        try{
-          const diskFile=join(this.cacheDirectory,'discovery-'+createHash('sha256').update(cacheKey).digest('hex').slice(0,20)+'.json');
-          const diskRaw=JSON.parse(await readFile(diskFile,'utf8')) as {at:number;result:{shelves:Row[];items:Row[];sources:Row[]}};
-          if(diskRaw&&Date.now()-diskRaw.at<30*60_000&&Array.isArray(diskRaw.result?.shelves)&&diskRaw.result.shelves.length>0){
-            for(const shelf of diskRaw.result.shelves){
-              if(typeof shelf.source==='string'&&Array.isArray(shelf.items)){
-                for(const item of shelf.items)try{this.persistWork(shelf.source,item);}catch{}
-              }
-            }
-            this.discoveryCache.set(cacheKey,diskRaw);
-            return diskRaw.result;
-          }
-        }catch{}
-      }
+    const reusable = () => {
+      const pref = this.db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('incognito');
+      return !pref || JSON.parse(String(pref.value_json)) !== true;
+    };
+    const cacheable = reusable();
+    const partition = () => JSON.stringify([source,category,categories?.slice().sort(),records.map(r=>[this.homeScope(r.source,''),r.manifest.version])]);
+    const cacheKey = partition();
+    if (cacheable && !forceRefresh) {
+      const mem = this.discoveryCache.get(cacheKey);
+      if (mem && Date.now()-mem.at < 10*60_000) return mem.result;
     }
     const shelves:Row[]=[],statuses:Row[]=[];
     for(let start=0;start<records.length;start+=4){const results=await Promise.all(records.slice(start,start+4).map(async record=>{try{
@@ -580,12 +645,11 @@ export class SourceCatalog {
       for(const value of results){if('error'in value){const error=toPluginError(value.error);statuses.push({source:value.source,status:'error',code:error.code,retryable:error.retryable,...(error.details?{details:error.details}:{})});}else{statuses.push({source:value.source,status:'ready'});shelves.push(...value.shelves!);}}
     }
     const result={shelves,items:shelves.flatMap(s=>s.items as Row[]),sources:statuses};
-    if(shelves.length>0){
-      const payload={at:Date.now(),result};
-      this.discoveryCache.set(cacheKey,payload);
-      if(!source&&this.db.path!==':memory:'){
-        const diskFile=join(this.cacheDirectory,'discovery-'+createHash('sha256').update(cacheKey).digest('hex').slice(0,20)+'.json');
-        void mkdir(this.cacheDirectory,{recursive:true}).then(()=>writeFile(diskFile,JSON.stringify(payload),'utf8')).catch(()=>{});
+    if (cacheable && reusable() && cacheKey === partition()) {
+      this.discoveryCache.delete(cacheKey);
+      if (shelves.length && !statuses.some(row => row.status === 'error')) {
+        if (this.discoveryCache.size >= 32) this.discoveryCache.delete(this.discoveryCache.keys().next().value!);
+        this.discoveryCache.set(cacheKey,{at:Date.now(),result});
       }
     }
     return result;
@@ -606,7 +670,7 @@ export class SourceCatalog {
       const list=bySource.get(src)??[];list.push({source:src,workId:wid});bySource.set(src,list);
     }
     const sourceGroups=[...bySource.values()],items:Row[]=[];let nextGroup=0;
-    await Promise.all(Array.from({length:Math.min(3,sourceGroups.length)},async()=>{while(nextGroup<sourceGroups.length){const group=sourceGroups[nextGroup++]!;for(let i=0;i<group.length;i++){const {source,workId}=group[i]!;signal?.throwIfAborted();if(i>0)await new Promise<void>((res,rej)=>{const t=setTimeout(res,450);signal?.addEventListener('abort',()=>{clearTimeout(t);rej(signal.reason);},{once:true});});try{
+    await Promise.all(Array.from({length:Math.min(3,sourceGroups.length)},async()=>{while(nextGroup<sourceGroups.length){const group=sourceGroups[nextGroup++]!;for(let i=0;i<group.length;i++){const {source,workId}=group[i]!;signal?.throwIfAborted();if(i>0)await new Promise<void>((res,rej)=>{const onAbort=()=>{clearTimeout(t);rej(signal?.reason);};const t=setTimeout(()=>{signal?.removeEventListener('abort',onAbort);res();},450);signal?.addEventListener('abort',onAbort,{once:true});});try{
       const existing=this.db.db.prepare(`SELECT chapter_id,read_state FROM chapters WHERE source=? AND work_id=? AND ${listedChapter}`).all(source,workId);if(setting('updateOnlyMultiChapter',true)&&existing.length<=1||setting('updateSkipUnread',false)&&existing.some(row=>row.read_state!=='read')||setting('updateSkipNotStarted',false)&&!this.db.db.prepare('SELECT 1 FROM history WHERE source=? AND work_id=? LIMIT 1').get(source,workId)){items.push({source,workId,status:'skipped'});continue;}
       const before=this.work(source,workId),oldIds=new Set(this.db.db.prepare(`SELECT chapter_id FROM chapters WHERE source=? AND work_id=? AND ${listedChapter}`).all(source,workId).map(row=>String(row.chapter_id)));const work=await this.detail(source,workId,signal);let complete=work.chaptersComplete===true,baseline=before.chaptersComplete===true;
       if(work.voiceRoot&&object(work.voiceRoot).type==='directory'){
@@ -622,7 +686,36 @@ export class SourceCatalog {
     return {thumbnails:this.presentThumbnails(source,workId,this.detailThumbnails.get(JSON.stringify([source,workId]))??[],sessionId),images:(this.detailImages.get(JSON.stringify([source,workId]))??[]).map((image,index)=>({mediaAuthorization:this.authorization(source,'detail-image:'+JSON.stringify([source,workId,index]),image.url,sessionId,undefined,undefined,true),thumbnailAuthorization:this.authorization(source,'detail-thumbnail:'+JSON.stringify([source,workId,index]),image.thumbnail??image.url,sessionId,undefined,undefined,true)}))};
   }
   async fetchAsset(source:string,url:string,signal?:AbortSignal){this.registered(source);if(!this.host.fetchResource)throw fail('UNSUPPORTED',422);let controller=this.sourceControllers.get(source);if(!controller){controller=new AbortController();this.sourceControllers.set(source,controller);}const active=signal?AbortSignal.any([signal,controller.signal]):controller.signal,response=await this.host.fetchResource(source,contentUrl(url),{signal:active});if(active.aborted){await response.body?.cancel();active.throwIfAborted();}return response;}
-  async readAsset(source:string,url:string,maxBytes:number,signal?:AbortSignal){const manifest=this.manifest(source),target=new URL(contentUrl(url));if(!manifest.domains.some(domain=>target.hostname===domain||target.hostname.endsWith('.'+domain)))throw fail('BLOCKED',403);const response=await this.fetchAsset(source,url,signal);if(!response.ok)throw fail('HTTP');const reader=response.body?.getReader(),chunks:Uint8Array[]=[];let size=0;try{if(reader)for(;;){const next=await reader.read();if(next.done)break;size+=next.value.length;if(size>maxBytes)throw fail('PARSE');chunks.push(next.value);}return Buffer.concat(chunks);}finally{await reader?.cancel().catch(()=>{});}}
+  async *assetChunks(source: string, url: string, maxBytes: number, signal?: AbortSignal) {
+    const manifest = this.manifest(source), target = new URL(contentUrl(url));
+    if (!manifest.domains.some(domain => target.hostname === domain || target.hostname.endsWith('.' + domain))) {
+      throw fail('BLOCKED', 403);
+    }
+    signal?.throwIfAborted();
+    const response = await this.fetchAsset(source, url, signal);
+    const reader = response.body?.getReader();
+    let size = 0;
+    try {
+      signal?.throwIfAborted();
+      if (!response.ok) throw fail('HTTP');
+      if (!reader) throw fail('PARSE');
+      for (;;) {
+        const next = await reader.read();
+        signal?.throwIfAborted();
+        if (next.done) break;
+        size += next.value.length;
+        if (size > maxBytes) throw fail('RESOURCE_LIMIT', 422);
+        yield next.value;
+      }
+    } finally {
+      await reader?.cancel().catch(() => {});
+    }
+  }
+  async readAsset(source: string, url: string, maxBytes: number, signal?: AbortSignal) {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of this.assetChunks(source, url, maxBytes, signal)) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  }
   async gameResources(source: string, workId: string, signal?: AbortSignal) {
     const artifact = this.registered(source).packagePath;
     const raw = await this.invoke(source, 'gameResources', { id: workId }, signal);
@@ -781,7 +874,7 @@ export class SourceCatalog {
   }
   async random(source:string,filters:Row,_sessionId:string,signal?:AbortSignal){
     const manifest=this.manifest(source);
-    const normalized=normalizeFilters(filters,manifest.searchCommonFilters);
+    const normalized=normalizeFilters(filters,manifest.searchCommonFilters,manifest.searchFilters);
     const raw=await this.invoke(source,'random',{filters:normalized.filters,...(normalized.common?{common:normalized.common}:{})},signal);
     const reference=typeof raw==='number' && Number.isSafeInteger(raw) ? String(raw) : typeof raw==='string' ? raw : object(raw).id;
     const id=contentText(reference,4096);
@@ -802,24 +895,28 @@ export class SourceCatalog {
       if(typeof current.parent==='string' && current.parent.length){scope+=" AND json_extract(node_metadata_json,'$.directoryId')=?";args.push(current.parent);}
       else {scope+=" AND chapter_id=?";args.push(chapterId);}
     }
-    const fields='SELECT chapter_id,title,node_type FROM chapters WHERE '+scope;
+    const fields='SELECT chapter_id,title,node_type,duration FROM chapters WHERE '+scope;
     const rows=this.db.db.prepare(fields+' ORDER BY sort,chapter_id LIMIT 201 OFFSET ?').all(...args,offset);
-    const publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type}:null;
+    const publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type,...(current.media_kind==='voice'?{duration:row.duration}:{})}:null;
     const prior=this.db.db.prepare(fields+' AND (sort<? OR sort=? AND chapter_id<?) ORDER BY sort DESC,chapter_id DESC LIMIT 1').get(...args,current.sort,current.sort,chapterId);
     const following=this.db.db.prepare(fields+' AND (sort>? OR sort=? AND chapter_id>?) ORDER BY sort,chapter_id LIMIT 1').get(...args,current.sort,current.sort,chapterId);
     return {previous:publicRow(prior),next:publicRow(following),items:rows.slice(0,200).map(publicRow),page:{nextCursor:rows.length>200?String(offset+200):null}};
   }
   async resolveInput(input:string,source?:string,signal?:AbortSignal){
     contentText(input,4096);const candidates:Row[]=[];const records=this.host.registry.list().filter(r=>r.enabled&&(!source||source===r.source)&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(r.source)?.enabled!==0);
-    for(const record of records){const manifest=record.manifest;const ids:string[]=[];for(const pattern of manifest.linkPatterns??[]){const regex=new RegExp(pattern,'g');for(const match of input.matchAll(regex)){if(ids.length>=100)throw fail('PARSE');const id=match[1]??match[0];if(id)ids.push(id);}}
-      if(!ids.length&&manifest.idPattern){const match=new RegExp(manifest.idPattern).exec(input.trim());if(match&&match[0]===input.trim())ids.push(match[2]?String(match[1])+'/'+match[2]:match[1]??match[0]);}
-      for(let id of new Set(ids)){if(manifest.capabilities?.resolveLink)id=contentText(await this.invoke(record.source,'resolveLink',{id},signal),512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}
+    const matches = await matchLinks(input, records.map(({ manifest }) => ({
+      linkPatterns: manifest.linkPatterns, idPattern: manifest.idPattern,
+    })), signal);
+    for(const [index, record] of records.entries()){
+      const manifest = record.manifest;
+      const ids = matches[index]!;
+      for(let id of ids){if(manifest.capabilities?.resolveLink)id=contentText(await this.invoke(record.source,'resolveLink',{id},signal),512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}
       if(!ids.length&&(manifest.capabilities as Record<string,boolean>|undefined)?.resolveContentLink&&/^https:\/\/\S+$/.test(input)){const raw=await this.invoke(record.source,'resolveContentLink',{url:input},signal);if(raw){const result=object(raw);if(result.type==='work'){const id=contentText(result.id,512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}else if(result.type==='search'){const url=contentUrl(result.url);candidates.push({source:record.source,type:'search',url,href:'/source/'+encodeURIComponent(record.source)+'?link='+encodeURIComponent(url)+(result.authorPlaylist===true&&manifest.capabilities?.videos&&manifest.capabilities?.searchLink?'&authorQueue=1':'')});}else if(result.type==='external')candidates.push({source:record.source,type:'external',url:contentUrl(result.url)});}}
     }return {items:candidates};
   }
   async comments(source:string,workId:string,request:Row,sessionId:string,signal?:AbortSignal){const work=this.db.db.prepare('SELECT 1 FROM works WHERE source=? AND work_id=?').get(source,workId)?this.work(source,workId):await this.detail(source,workId,signal);if(work.commentsAvailable===false)throw fail('UNSUPPORTED',422);const raw=await this.invoke(source,'comments',{id:workId,request},signal);return commentPage(raw,(url,key)=>this.authorization(source,'comments:'+JSON.stringify([workId,key]),url,sessionId,undefined,undefined,true));}
   async interact(source:string,workId:string,request:Row,signal?:AbortSignal){const result=await this.invoke(source,'interaction',{id:workId,request},signal);if(Buffer.byteLength(JSON.stringify(result))>128000)throw fail('PARSE');return {result:publicContentValue(result)};}
-  async related(source:string,workId:string,request:Row,sessionId:string,signal?:AbortSignal){const raw=await this.invoke(source,'related',{id:workId,request},signal);const row=Array.isArray(raw)?{items:raw,hasNext:false}:object(raw);if(!Array.isArray(row.items)||row.items.length>1000)throw fail('PARSE');return {items:row.items.map(value=>this.presentWork(this.persistWork(source,value),sessionId)),hasNext:row.hasNext===true,cursor:row.cursor,page:row.page};}
+  async related(source:string,workId:string,request:Row,sessionId:string,signal?:AbortSignal){const raw=await this.invoke(source,'related',{id:workId,request},signal);const row=Array.isArray(raw)?{items:raw,hasNext:false}:object(raw);if(!Array.isArray(row.items)||row.items.length>1000)throw fail('PARSE');return {items:row.items.map(value=>this.presentWork(this.persistWork(source,value),sessionId)),hasNext:row.hasNext===true,cursor:row.cursor,page:row.page,reset:row.reset===true};}
   private presentThumbnails(source:string,workId:string,values:Row[],sessionId:string){const sharedByUrl=new Map<string,ReturnType<SourceCatalog['authorization']>>();return values.map(item=>{const {url,...data}=item;const urlStr=String(url);let auth=sharedByUrl.get(urlStr);if(!auth){auth=this.authorization(source,'thumbnail:'+createHash('sha256').update(JSON.stringify([workId,urlStr])).digest('base64url'),urlStr,sessionId,undefined,undefined,true);sharedByUrl.set(urlStr,auth);}return {...data,mediaAuthorization:auth};});}
   async thumbnails(source:string,workId:string,page:number,sessionId:string,signal?:AbortSignal){const raw=await this.invoke(source,'thumbnails',{id:workId,page},signal);const row=Array.isArray(raw)?{thumbnails:raw,hasNext:false}:object(raw);const values=row.thumbnails??row.items??row.images;if(!Array.isArray(values)||values.length>1000)throw fail('PARSE');return {items:this.presentThumbnails(source,workId,values.map(thumbnailValue),sessionId),hasNext:row.hasNext===true};}
   async magnets(source:string,workId:string,signal?:AbortSignal){return {items:magnetItems(await this.invoke(source,'metadataMagnets',{id:workId},signal))};}
@@ -936,7 +1033,11 @@ export class SourceCatalog {
   }
   private reverseMatch(source:string,raw:unknown,sessionId:string):Row {
     const value=object(raw);const title=text(value.title,'title');const result:Row={source,title};
-    for(const key of ['keyword','description'])if(value[key]!==undefined)result[key]=text(value[key],key,key==='keyword'?512:8192);
+    for (const key of ['keyword', 'description']) {
+      const field = value[key];
+      if (field == null || field === '') continue;
+      result[key] = text(field, key, key === 'keyword' ? 512 : 8192);
+    }
     if(value.url!==undefined){const url=new URL(text(value.url,'url',8192));if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.port||url.hostname==='localhost'||url.hostname.endsWith('.local'))throw fail('PARSE');result.url=url.toString();}
     if(!result.keyword&&!result.url)throw fail('PARSE');
     if(value.similarity!==undefined){if(typeof value.similarity!=='number'||!Number.isFinite(value.similarity)||value.similarity<0||value.similarity>100)throw fail('PARSE');result.similarity=value.similarity;}
@@ -945,12 +1046,47 @@ export class SourceCatalog {
   }
   async reverseSearch(body:Row,sessionId:string,signal?:AbortSignal) {
     for(const [key,value]of this.reverseCursors)if(value.expires<Date.now())this.reverseCursors.delete(key);
-    let state:{source:string;sessionId:string;artifact:string;pending:Row[];continuation?:unknown;expires:number;result?:{items:Row[];page:{limit:number;nextCursor:string|null};sources:Row[]}};
-    const parse=(source:string,raw:unknown)=>{const value=Array.isArray(raw)?{matches:raw}:object(raw);if(!Array.isArray(value.matches)||value.matches.length>1000)throw fail('PARSE');return {pending:value.matches.map(item=>this.reverseMatch(source,item,sessionId)),continuation:value.continuation};};
-    if(body.cursor!==undefined){const prior=this.reverseCursors.get(String(body.cursor));if(!prior||prior.sessionId!==sessionId||prior.artifact!==this.registered(prior.source).packagePath)throw fail('BAD_REQUEST',400);if(prior.result)return prior.result;state={...prior,pending:[...prior.pending]};if(!state.pending.length&&state.continuation!==undefined){const next=parse(state.source,await this.invoke(state.source,'reverseSearchMore',state.continuation,signal));state.pending=next.pending;state.continuation=next.continuation;}}
+    let state: ReverseCursor;
+    const parse = (source: string, raw: unknown, previous: string[] = []) => {
+      const value = Array.isArray(raw) ? { matches: raw } : object(raw);
+      if (!Array.isArray(value.matches) || value.matches.length > 1000 ||
+          value.matches.length < previous.length) throw fail('PARSE');
+      // 分批续载返回累计结果，校验已显示部分的顺序，仅为新增项创建媒体授权。
+      const identities = value.matches.map(item => {
+        const row = object(item);
+        return JSON.stringify([row.url, row.keyword]);
+      });
+      if (previous.some((key, index) => identities[index] !== key)) throw fail('PARSE');
+      const pending = value.matches.slice(previous.length).map(item => this.reverseMatch(source, item, sessionId));
+      return { pending, identities, continuation: value.continuation };
+    };
+    const cursor = body.cursor === undefined ? undefined : String(body.cursor);
+    if (cursor !== undefined) {
+      const prior = this.reverseCursors.get(cursor);
+      if (!prior || prior.sessionId !== sessionId ||
+          prior.artifact !== this.registered(prior.source).packagePath) throw fail('BAD_REQUEST', 400);
+      if (prior.result) return prior.result;
+      state = { ...prior, pending: [...prior.pending] };
+      if (!state.pending.length && state.continuation !== undefined) {
+        const raw = await this.invoke(state.source, 'reverseSearchMore', state.continuation, signal);
+        if (this.reverseCursors.get(cursor) !== prior || prior.expires <= Date.now()) throw fail('BAD_REQUEST', 400);
+        if (prior.result) return prior.result;
+        const next = parse(state.source, raw, state.identities);
+        if (isDeepStrictEqual(next.continuation, state.continuation)) throw fail('PARSE');
+        Object.assign(state, next);
+      }
+    }
     else {const source=text(body.source,'source',100);if(!isSourceKey(source))throw fail('BAD_REQUEST',400);this.registered(source);let raw=await this.invoke(source,'reverseSearch',{base64:body.contentBase64,mimeType:body.mimeType},signal);if(raw&&typeof raw==='object'&&!Array.isArray(raw)&&(raw as Row).browser){if(!this.browser||!this.host.finishReverseSearch)throw fail('SOURCE_HOST_UNAVAILABLE',503);const manifest=this.manifest(source);const id=this.browser.create({domains:manifest.domains,navigationDomains:manifest.domains,frameDomains:manifest.domains});try{const session=this.browser.get(id);if(this.host.browserCookies)await session.setCookies(await this.host.browserCookies(source));const page=await session.reverseSearch((raw as Row).browser as ReverseSearchDescriptor,{base64:String(body.contentBase64),mimeType:String(body.mimeType)},signal);if(this.host.setCookies)await this.host.setCookies(source,await session.cookies());raw=await this.host.finishReverseSearch(source,page,{signal,timeoutMs:30000});}catch(error){const code=(error as {code?:string}).code??'BROWSER_ERROR';throw fail(code,code==='TIMEOUT'?504:code==='CANCELLED'?499:502);}finally{await this.browser.cancel(id);}}state={source,sessionId,artifact:this.registered(source).packagePath,...parse(source,raw),expires:Date.now()+10*60_000};}
     const items=state.pending.splice(0,20);let nextCursor:string|null=null;if(state.pending.length||state.continuation!==undefined){if(this.reverseCursors.size>=1000)throw fail('RATE_LIMITED',429);nextCursor=randomBytes(24).toString('base64url');this.reverseCursors.set(nextCursor,state);}
-    const result={items,page:{limit:20,nextCursor},sources:[{source:state.source,status:'ready'}]};if(body.cursor!==undefined)this.reverseCursors.get(String(body.cursor))!.result=result;return result;
+    const result={items,page:{limit:20,nextCursor},sources:[{source:state.source,status:'ready'}]};
+    if (cursor !== undefined) {
+      const prior = this.reverseCursors.get(cursor)!;
+      prior.result = result;
+      prior.pending = [];
+      prior.identities = [];
+      delete prior.continuation;
+    }
+    return result;
   }
 
 }

@@ -1,9 +1,13 @@
+using System.Diagnostics;
 using System.Drawing;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Web.WebView2.Core;
 using Park.Core.Configuration;
+using Park.Core.Models;
+using Park.Engine.Network;
 
 namespace Park.Engine.Access;
 
@@ -11,33 +15,117 @@ public sealed record AgeGateRule(
     string Selector,
     string ReadySelector,
     IReadOnlyList<string> RequiredCookies,
-    string? ClickSelector,
-    string? CheckSelector,
-    string? DateSelector);
+    string? ClickSelector = null,
+    string? CheckSelector = null,
+    string? DateSelector = null,
+    string? RawRuleJson = null,
+    bool HasAuto = false,
+    bool IsMultiStage = false);
 
 /// <summary>
-/// Headless browser interaction engine aligned with AGENTS.md, DEVELOPMENT.md, and BrowserChallengeInput.kt:
-/// - Declarative age gate confirmation (fixed 1999-12-31 birth date only when AdultConfirmed == true & single form)
-/// - Trusted Turnstile challenge verification via offscreen CoreWebView2CompositionController.SendMouseInput
-///   (max 3 attempts per document, >= 8s interval, per-document one-time token, never hijacks OS cursor or opens debug ports)
+/// Browser interaction & challenge-detection engine aligned across Android, Apple, Windows, and Web:
+/// - Shares the exact single-source-of-truth declarative confirmation script (native/park-ffi/src/confirmation.js)
+///   with multi-stage state machine (click, checkbox, single/split birthDate, questionnaire), 4-submission cap,
+///   same-document re-entry lock, 500ms READY stability, and requiredCookies verification.
+/// - Shares identical Cloudflare firewall (1006/1009/1020), full-page challenge (with 10-language titles),
+///   and zero-false-positive embedded Turnstile detection rules.
+/// - Preserves bounded offscreen CoreWebView2CompositionController.SendMouseInput handling on Windows.
 /// </summary>
 public static class AccessChallengeEngine
 {
     public const string FixedAdultBirthDate = "1999-12-31";
+    private static string EmbeddedScript(string name)
+    {
+        var assembly = typeof(AccessChallengeEngine).Assembly;
+        using var stream = assembly.GetManifestResourceStream("Park.Engine.Resources." + name)
+            ?? throw new InvalidOperationException($"Missing embedded resource {name}");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    public static string DocumentConfirmationScript { get; } = EmbeddedScript("confirmation.js");
+    public static string PageReadyCheckScript { get; } = EmbeddedScript("verification-ready.js");
+
+    private static bool SecurePage(Uri uri) => uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort &&
+        uri.UserInfo.Length == 0 && uri.HostNameType == UriHostNameType.Dns;
+
+    public static bool IsFirewallBlocked(int status, string body) => SiteVerification.IsFirewallBlocked(status, body);
+
+    public static bool IsVerificationTitle(string title, string html) =>
+        SiteVerification.IsVerificationTitle(title, html);
+
+    public static bool IsEmbeddedTurnstileHtml(string body) =>
+        SiteVerification.IsEmbeddedTurnstileHtml(body);
+
+    public static bool IsCloudflareChallenge(int status, IReadOnlyDictionary<string, string> headers, string body)
+    {
+        headers.TryGetValue("content-type", out var contentType);
+        headers.TryGetValue("cf-mitigated", out var mitigated);
+        return SiteVerification.IsChallenge(status, contentType ?? "text/html", mitigated, body);
+    }
+
+    // The isolated browser and the visible verification window share the same
+    // declarative confirmation state machine. Pages without a safe automatic
+    // rule remain available through the visible verification flow.
+    public static async Task<bool> IsStablePageAsync(CoreWebView2 web, AgeGateRule? gate,
+        IReadOnlyList<string> domains, Func<bool> isCurrent, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!isCurrent() || !Uri.TryCreate(web.Source, UriKind.Absolute, out var origin) || !SecurePage(origin) ||
+            !PublicAddressValidator.HostInDomains(origin.IdnHost, domains)) return false;
+        bool Current() => isCurrent() && Uri.TryCreate(web.Source, UriKind.Absolute, out var page) &&
+            SecurePage(page) && page.IdnHost == origin.IdnHost;
+        if (gate is { HasAuto: true } && AppSettings.Instance.AdultConfirmed &&
+            !await TryHandleAgeGateAsync(web, gate, ct, isCurrent: Current)) return false;
+        var address = web.Source;
+        ulong generation = 0;
+        void Navigating(object? sender, CoreWebView2NavigationStartingEventArgs args) => generation++;
+        web.NavigationStarting += Navigating;
+        var rule = gate == null ? "null" : JsonSerializer.Serialize(new { gate = gate.Selector, ready = gate.ReadySelector });
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        var token = deadline.Token;
+        var stable = false;
+        try
+        {
+            while (generation == 0 && Current() && web.Source == address)
+            {
+                token.ThrowIfCancellationRequested();
+                if (await web.ExecuteScriptAsync($"({PageReadyCheckScript})({rule})").WaitAsync(token) != "true" ||
+                    gate is { RequiredCookies.Count: > 0 } &&
+                    !await HasRequiredCookiesAsync(web, origin.AbsoluteUri, gate.RequiredCookies, token))
+                {
+                    stable = false;
+                    await Task.Delay(200, token);
+                    continue;
+                }
+                token.ThrowIfCancellationRequested();
+                if (stable) return generation == 0 && Current() && web.Source == address;
+                stable = true;
+                await Task.Delay(500, token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        finally { web.NavigationStarting -= Navigating; }
+        return false;
+    }
 
     public static AgeGateRule? ParseConfirmation(JsonObject? networkNode)
     {
         if (networkNode?["confirmation"] is not JsonObject conf) return null;
-        var selector = conf["selector"]?.GetValue<string>() ?? string.Empty;
-        var ready = conf["readySelector"]?.GetValue<string>() ?? string.Empty;
-        if (string.IsNullOrEmpty(selector) || string.IsNullOrEmpty(ready)) return null;
+        var selector = conf["selector"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        var ready = conf["readySelector"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(selector) || selector.Length > 1024 || selector.Contains('\r') || selector.Contains('\n'))
+            return null;
+        if (ready.Length > 1024 || ready.Contains('\r') || ready.Contains('\n'))
+            return null;
 
         var reqCookies = new List<string>();
         if (conf["requiredCookies"] is JsonArray rc)
         {
             foreach (var c in rc)
-                if (c is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s))
-                    reqCookies.Add(s);
+                if (c is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+                    reqCookies.Add(s.Trim());
         }
 
         var auto = conf["auto"] as JsonObject;
@@ -45,69 +133,150 @@ public static class AccessChallengeEngine
         var check = auto?["checkSelector"]?.GetValue<string>();
         var birth = auto?["birthDate"] as JsonObject;
         var dateSel = birth?["dateSelector"]?.GetValue<string>();
-        return new AgeGateRule(selector, ready, reqCookies, click, check, dateSel);
+        var isMultiStage = auto?["questionnaire"] is JsonObject;
+        return new AgeGateRule(
+            selector, ready, reqCookies, click, check, dateSel,
+            RawRuleJson: conf.ToJsonString(),
+            HasAuto: auto is not null,
+            IsMultiStage: isMultiStage);
     }
 
+    public static async Task<bool> HasRequiredCookiesAsync(
+        CoreWebView2 webView,
+        string url,
+        IReadOnlyList<string> requiredCookies,
+        CancellationToken ct)
+    {
+        if (requiredCookies.Count == 0) return true;
+        var cookies = await webView.CookieManager.GetCookiesAsync(url).WaitAsync(ct);
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var cookie in cookies)
+        {
+            if (!string.IsNullOrEmpty(cookie.Name) && !string.IsNullOrEmpty(cookie.Value))
+                present.Add(cookie.Name);
+        }
+        return requiredCookies.All(present.Contains);
+    }
+
+    /// <summary>
+    /// Runs the shared native/park-ffi/src/confirmation.js state machine inside WebView2.
+    /// Supports single/multi-stage age gates, split birthDate, questionnaire, requiredCookies,
+    /// same-document re-entry locking, 4-submission cap, and 500ms READY stability.
+    /// </summary>
     public static async Task<bool> TryHandleAgeGateAsync(
         CoreWebView2 webView,
         AgeGateRule rule,
-        CancellationToken ct)
+        CancellationToken ct,
+        TimeSpan? timeout = null, Func<bool>? isCurrent = null)
     {
-        if (!AppSettings.Instance.AdultConfirmed) return false;
+        if (!AppSettings.Instance.AdultConfirmed || !rule.HasAuto) return false;
 
-        var payload = JsonSerializer.Serialize(new
+        var ruleJson = !string.IsNullOrWhiteSpace(rule.RawRuleJson)
+            ? rule.RawRuleJson
+            : JsonSerializer.Serialize(new
+            {
+                selector = rule.Selector,
+                readySelector = rule.ReadySelector,
+                requiredCookies = rule.RequiredCookies,
+                auto = new
+                {
+                    clickSelector = rule.ClickSelector,
+                    checkSelector = rule.CheckSelector,
+                    birthDate = rule.DateSelector is { Length: > 0 } ? new { dateSelector = rule.DateSelector } : null,
+                },
+            });
+
+        var targetUrl = webView.Source;
+        if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out var targetUri) || !SecurePage(targetUri))
+            return false;
+
+        var budget = timeout ?? (rule.IsMultiStage ? TimeSpan.FromSeconds(24) : TimeSpan.FromSeconds(18));
+        var sw = Stopwatch.StartNew();
+        long generation = 0;
+        var navigating = false;
+        long? submittedGeneration = null;
+        var submissions = 0;
+        const int maxSubmissions = 4;
+        string? stableMarker = null;
+        long stableSinceMs = 0;
+
+        ulong navigation = 0;
+        void OnStarting(object? _, CoreWebView2NavigationStartingEventArgs e)
         {
-            selector = rule.Selector,
-            readySelector = rule.ReadySelector,
-            clickSelector = rule.ClickSelector,
-            checkSelector = rule.CheckSelector,
-            dateSelector = rule.DateSelector,
-            birthDate = FixedAdultBirthDate,
-        });
-
-        var script = $$"""
-            (() => {
-              const cfg = {{payload}};
-              if (document.querySelector(cfg.readySelector) && !document.querySelector(cfg.selector)) {
-                return 'ready';
-              }
-              const gate = document.querySelector(cfg.selector);
-              if (!gate) return 'absent';
-              if (cfg.checkSelector) {
-                const checks = gate.querySelectorAll(cfg.checkSelector);
-                if (checks.length === 1 && !checks[0].checked) checks[0].click();
-              }
-              if (cfg.dateSelector) {
-                const dates = gate.querySelectorAll(cfg.dateSelector);
-                if (dates.length !== 1) return 'ambiguous';
-                const el = dates[0];
-                el.value = cfg.birthDate;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-              if (cfg.clickSelector) {
-                const btns = gate.querySelectorAll(cfg.clickSelector);
-                if (btns.length !== 1) return 'ambiguous';
-                btns[0].click();
-                return 'clicked';
-              }
-              return 'noop';
-            })()
-            """;
-
-        var resultRaw = await webView.ExecuteScriptAsync(script).WaitAsync(ct);
-        var state = JsonSerializer.Deserialize<string>(resultRaw);
-        if (state == "ready") return true;
-        if (state != "clicked") return false;
-
-        for (var i = 0; i < 12; i++)
-        {
-            await Task.Delay(500, ct);
-            var verifyRaw = await webView.ExecuteScriptAsync(
-                $"Boolean(document.querySelector({JsonSerializer.Serialize(rule.ReadySelector)}) && !document.querySelector({JsonSerializer.Serialize(rule.Selector)}))").WaitAsync(ct);
-            if (verifyRaw == "true") return true;
+            navigation = e.NavigationId;
+            Interlocked.Increment(ref generation);
+            Volatile.Write(ref navigating, true);
         }
-        return false;
+        void OnCompleted(object? _, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (e.NavigationId == navigation) Volatile.Write(ref navigating, false);
+        }
+
+        webView.NavigationStarting += OnStarting;
+        webView.NavigationCompleted += OnCompleted;
+        try
+        {
+            var scriptBody = DocumentConfirmationScript;
+            var quotedRule = JsonSerializer.Serialize(ruleJson);
+            var quotedTarget = JsonSerializer.Serialize(targetUrl);
+
+            while (!ct.IsCancellationRequested && sw.Elapsed < budget)
+            {
+                if (Volatile.Read(ref navigating))
+                {
+                    stableMarker = null;
+                    await Task.Delay(250, ct);
+                    continue;
+                }
+
+                var currentGen = Interlocked.Read(ref generation);
+                var currentUrl = webView.Source;
+                if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out var curUri) || !SecurePage(curUri) ||
+                    curUri.IdnHost != targetUri.IdnHost || isCurrent?.Invoke() == false) return false;
+
+                var alreadySubmitted = submittedGeneration == currentGen || submissions >= maxSubmissions;
+                var evalScript = $"{scriptBody}(JSON.parse({quotedRule}), {quotedTarget}, {(alreadySubmitted ? "true" : "false")})";
+                var raw = await webView.ExecuteScriptAsync(evalScript).WaitAsync(ct);
+                var state = raw is null or "null" ? null : JsonSerializer.Deserialize<string>(raw);
+                var changed = currentGen != Interlocked.Read(ref generation) || !string.Equals(webView.Source, currentUrl, StringComparison.Ordinal);
+
+                if (state == "SUBMITTED")
+                {
+                    submittedGeneration = currentGen;
+                    submissions++;
+                }
+                else if (state is null || changed)
+                {
+                    submittedGeneration = currentGen;
+                }
+
+                if (!changed && state is not null && state.StartsWith("READY:", StringComparison.Ordinal) &&
+                    await HasRequiredCookiesAsync(webView, targetUrl, rule.RequiredCookies, ct))
+                {
+                    var marker = $"{currentGen}:{currentUrl}:{state}";
+                    if (stableMarker != marker)
+                    {
+                        stableMarker = marker;
+                        stableSinceMs = sw.ElapsedMilliseconds;
+                    }
+                    if (sw.ElapsedMilliseconds - stableSinceMs >= 500 && currentGen == generation &&
+                        webView.Source == currentUrl && !navigating && isCurrent?.Invoke() != false)
+                        return true;
+                }
+                else
+                {
+                    stableMarker = null;
+                }
+
+                await Task.Delay(state == "SUBMITTED" ? 350 : 250, ct);
+            }
+            return false;
+        }
+        finally
+        {
+            webView.NavigationStarting -= OnStarting;
+            webView.NavigationCompleted -= OnCompleted;
+        }
     }
 
     public static async Task<bool> TrySolveTurnstileOffscreenAsync(
@@ -135,17 +304,23 @@ public static class AccessChallengeEngine
                 (() => {
                   const token = {{JsonSerializer.Serialize(oneTimeToken)}};
                   const frames = [...document.querySelectorAll('iframe[src^="https://challenges.cloudflare.com/"]')];
-                  if (frames.length !== 1) return null;
-                  const rect = frames[0].getBoundingClientRect();
+                  const frame = frames.find(item => {
+                    const rect = item.getBoundingClientRect();
+                    const style = getComputedStyle(item);
+                    return rect.width >= 40 && rect.height >= 24 &&
+                      style.display !== 'none' && style.visibility !== 'hidden' &&
+                      style.pointerEvents !== 'none' && rect.right > 0 && rect.bottom > 0 &&
+                      rect.left < window.innerWidth && rect.top < window.innerHeight;
+                  });
+                  if (!frame) return null;
+                  const rect = frame.getBoundingClientRect();
                   if (rect.width < 40 || rect.height < 24) return null;
                   const x = rect.left + Math.min(34, rect.width * 0.18);
                   const y = rect.top + rect.height * 0.5;
-                  const hit = document.elementFromPoint(x, y);
-                  if (hit !== frames[0]) return null;
                   return {
                     token,
                     url: location.href,
-                    frame: frames[0].src,
+                    frame: frame.src,
                     width: window.innerWidth,
                     height: window.innerHeight,
                     x,

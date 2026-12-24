@@ -1,8 +1,10 @@
 use super::*;
 mod bundle;
+use super::comic::{
+    accepts_legacy_page, download_page_name, page_identity, pending_comic, MAX_PENDING_COMIC,
+};
 use crate::{ProgressStore, StorageError};
 use park_media::Priority;
-use super::comic::{accepts_legacy_page, download_page_name, page_identity, pending_comic, MAX_PENDING_COMIC};
 use park_storage::downloads as queue;
 use serde_json::{json, Value};
 use std::{
@@ -26,90 +28,184 @@ pub struct DownloadBook {
 
 #[uniffi::export]
 impl ProgressStore {
-    pub fn choose_video_download_line(&self, key: ChapterKey, lines: Arc<VideoLines>, index: u32)
-        -> std::result::Result<(), StorageError> {
-        if lines.live || lines.owner != key.source
-            || lines.episode.as_ref() != Some(&(key.work_id.clone(), key.chapter_id.clone())) {
+    pub fn choose_video_download_line(
+        &self,
+        key: ChapterKey,
+        lines: Arc<VideoLines>,
+        index: u32,
+    ) -> std::result::Result<(), StorageError> {
+        if lines.live
+            || lines.owner != key.source
+            || lines.episode.as_ref() != Some(&(key.work_id.clone(), key.chapter_id.clone()))
+        {
             return Err(StorageError::InvalidDownload);
         }
         let choice = park_media::download::selection(&lines.grant, index as usize, &key.chapter_id)
             .map_err(|_| StorageError::InvalidDownload)?;
         let mut db = self.lock()?;
-        Ok(queue::choose_video_line(&mut db, &key.source, &key.work_id, &key.chapter_id, choice)?)
+        Ok(queue::choose_video_line(
+            &mut db,
+            &key.source,
+            &key.work_id,
+            &key.chapter_id,
+            choice,
+        )?)
     }
 
-    pub fn enqueue_attachment_bundle(&self, book: DownloadBook, node: Option<String>, scope: Option<String>, directory:String)
-        -> std::result::Result<(),StorageError> {
-        if book.source.is_empty() || book.work.is_empty() || book.title.trim().is_empty() || book.domain=="live" {
+    pub fn enqueue_attachment_bundle(
+        &self,
+        book: DownloadBook,
+        node: Option<String>,
+        scope: Option<String>,
+        directory: String,
+    ) -> std::result::Result<(), StorageError> {
+        if book.source.is_empty()
+            || book.work.is_empty()
+            || book.title.trim().is_empty()
+            || book.domain == "live"
+        {
             return Err(StorageError::InvalidDownload);
         }
-        let mut item=json!({"id":book.work,"title":book.title,"mediaKind":book.media,"contentDomain":book.domain});
-        if let Some(raw)=scope {
-            if raw.len()>65536 {return Err(StorageError::InvalidDownload);}
-            let data:Value=serde_json::from_str(&raw).map_err(|_|StorageError::InvalidDownload)?;
-            let map=data.as_object().ok_or(StorageError::InvalidDownload)?;
-            if map.keys().any(|k| !matches!(k.as_str(),"target"|"feed"|"search"|"options"|"common"|"scope")) {
+        let mut item = json!({"id":book.work,"title":book.title,"mediaKind":book.media,"contentDomain":book.domain});
+        if let Some(raw) = scope {
+            if raw.len() > 65536 {
                 return Err(StorageError::InvalidDownload);
             }
-            item["downloadScope"]=data;
+            let data: Value =
+                serde_json::from_str(&raw).map_err(|_| StorageError::InvalidDownload)?;
+            let map = data.as_object().ok_or(StorageError::InvalidDownload)?;
+            if map.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "target" | "feed" | "search" | "options" | "common" | "scope"
+                )
+            }) {
+                return Err(StorageError::InvalidDownload);
+            }
+            item["downloadScope"] = data;
         }
-        let (chapter,node)=match node {
+        let (chapter, node) = match node {
             Some(raw) => {
-                if book.media!="voice" || raw.len()>65536 {return Err(StorageError::InvalidDownload);}
-                let data:Value=serde_json::from_str(&raw).map_err(|_|StorageError::InvalidDownload)?;
-                let id=data["id"].as_str().filter(|x|!x.is_empty()).ok_or(StorageError::InvalidDownload)?;
-                let name=data["name"].as_str().filter(|x|!x.is_empty()).ok_or(StorageError::InvalidDownload)?;
-                let kind=data["type"].as_str().ok_or(StorageError::InvalidDownload)?;
-                if !matches!(kind,"audio"|"video"|"image"|"script"|"subtitle"|"directory"|"other"|"file") {
+                if book.media != "voice" || raw.len() > 65536 {
                     return Err(StorageError::InvalidDownload);
                 }
-                let mut node=json!({"id":id,"name":name,"type":kind});
-                if let Some(ids)=data["subtitleIds"].as_array() {
-                    if ids.iter().any(|x|x.as_str().is_none_or(str::is_empty)) {return Err(StorageError::InvalidDownload);}
-                    node["subtitleIds"]=json!(ids);
+                let data: Value =
+                    serde_json::from_str(&raw).map_err(|_| StorageError::InvalidDownload)?;
+                let id = data["id"]
+                    .as_str()
+                    .filter(|x| !x.is_empty())
+                    .ok_or(StorageError::InvalidDownload)?;
+                let name = data["name"]
+                    .as_str()
+                    .filter(|x| !x.is_empty())
+                    .ok_or(StorageError::InvalidDownload)?;
+                let kind = data["type"].as_str().ok_or(StorageError::InvalidDownload)?;
+                if !matches!(
+                    kind,
+                    "audio"
+                        | "video"
+                        | "image"
+                        | "script"
+                        | "subtitle"
+                        | "directory"
+                        | "other"
+                        | "file"
+                ) {
+                    return Err(StorageError::InvalidDownload);
                 }
-                (json!({"id":id,"title":name}),node)
+                let mut node = json!({"id":id,"name":name,"type":kind});
+                if let Some(ids) = data["subtitleIds"].as_array() {
+                    if ids.iter().any(|x| x.as_str().is_none_or(str::is_empty)) {
+                        return Err(StorageError::InvalidDownload);
+                    }
+                    node["subtitleIds"] = json!(ids);
+                }
+                (json!({"id":id,"title":name}), node)
             }
-            None => (json!({"id":"_","title":book.title}),json!({})),
+            None => (json!({"id":"_","title":book.title}), json!({})),
         };
-        let mut db=self.lock()?;
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        queue::enqueue_chapters(&tx,&book.source,&item,&[chapter],Path::new(&directory),"bundle",Some(&node),crate::tavern::now()?)?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        queue::enqueue_chapters(
+            &tx,
+            &book.source,
+            &item,
+            &[chapter],
+            Path::new(&directory),
+            "bundle",
+            Some(&node),
+            crate::tavern::now()?,
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn enqueue_download(
-        &self, book: DownloadBook, chapters: Vec<crate::OfflineChapter>, directory: String,
-        lines: Option<Arc<VideoLines>>, index: Option<u32>,
+        &self,
+        book: DownloadBook,
+        chapters: Vec<crate::OfflineChapter>,
+        directory: String,
+        lines: Option<Arc<VideoLines>>,
+        index: Option<u32>,
     ) -> std::result::Result<(), StorageError> {
         use rusqlite::TransactionBehavior;
         let invalid = StorageError::InvalidDownload;
-        if book.source.is_empty() || book.work.is_empty() || book.title.trim().is_empty()
-            || book.domain == "live" || chapters.is_empty()
-            || chapters.iter().any(|c| c.id.is_empty() || c.title.trim().is_empty())
-            || book.single_chapter_id.as_ref().is_some_and(|id| chapters.len() != 1 || &chapters[0].id != id) {
+        if book.source.is_empty()
+            || book.work.is_empty()
+            || book.title.trim().is_empty()
+            || book.domain == "live"
+            || chapters.is_empty()
+            || chapters
+                .iter()
+                .any(|c| c.id.is_empty() || c.title.trim().is_empty())
+            || book
+                .single_chapter_id
+                .as_ref()
+                .is_some_and(|id| chapters.len() != 1 || &chapters[0].id != id)
+        {
             return Err(invalid);
         }
         let choice = match (book.media.as_str(), lines, index) {
-            ("video", Some(lines), Some(index)) if !lines.live && lines.owner == book.source
-                && lines.episode.as_ref() == Some(&(book.work.clone(), chapters[0].id.clone())) => {
-                Some(park_media::download::selection(&lines.grant, index as usize, &chapters[0].id)
-                    .map_err(|_| StorageError::InvalidDownload)?)
+            ("video", Some(lines), Some(index))
+                if !lines.live
+                    && lines.owner == book.source
+                    && lines.episode.as_ref()
+                        == Some(&(book.work.clone(), chapters[0].id.clone())) =>
+            {
+                Some(
+                    park_media::download::selection(&lines.grant, index as usize, &chapters[0].id)
+                        .map_err(|_| StorageError::InvalidDownload)?,
+                )
             }
             ("comic" | "novel", None, None) => None,
             _ => return Err(invalid),
         };
-        let chapters: Vec<_> = chapters.iter().map(|c| json!({"id": c.id, "title": c.title})).collect();
+        let chapters: Vec<_> = chapters
+            .iter()
+            .map(|c| json!({"id": c.id, "title": c.title}))
+            .collect();
         let mut item = json!({"id": book.work, "title": book.title, "mediaKind": book.media,
                               "contentDomain": book.domain});
-        if let Some(cover) = book.cover { item["cover"] = cover.into(); }
-        if let Some(chapter) = book.single_chapter_id { item["singleChapterId"] = chapter.into(); }
-        else { item["chapters"] = json!(chapters); }
+        if let Some(cover) = book.cover {
+            item["cover"] = cover.into();
+        }
+        if let Some(chapter) = book.single_chapter_id {
+            item["singleChapterId"] = chapter.into();
+        } else {
+            item["chapters"] = json!(chapters);
+        }
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        queue::enqueue_chapters(&tx, &book.source, &item, &chapters, Path::new(&directory),
-            &book.media, choice.as_ref(), crate::tavern::now()?)?;
+        queue::enqueue_chapters(
+            &tx,
+            &book.source,
+            &item,
+            &chapters,
+            Path::new(&directory),
+            &book.media,
+            choice.as_ref(),
+            crate::tavern::now()?,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -123,22 +219,39 @@ pub(super) fn checked(value: Value) -> Result<Value> {
         Ok(value["value"].clone())
     } else {
         Err(match value["error"]["code"].as_str() {
-            Some("BLOCKED") if value["error"]["status"] == 403 &&
-                (value["error"]["diagnostics"]["reason"] == "FIREWALL_BLOCKED" ||
-                    (value["error"]["diagnostics"]["reason"].is_null() &&
-                     value["error"]["message"] == "站点拒绝了当前网络的访问，请更换网络或代理后重试")) => SourceFailure::FirewallBlocked,
-            Some("BLOCKED" | "HTTP") if value["error"]["status"] == 403 => SourceFailure::AccessDenied,
+            Some("BLOCKED")
+                if value["error"]["status"] == 403
+                    && (value["error"]["diagnostics"]["reason"] == "FIREWALL_BLOCKED"
+                        || (value["error"]["diagnostics"]["reason"].is_null()
+                            && value["error"]["message"]
+                                == "站点拒绝了当前网络的访问，请更换网络或代理后重试")) =>
+            {
+                SourceFailure::FirewallBlocked
+            }
+            Some("BLOCKED") => SourceFailure::AccessDenied,
+            Some("HTTP") if value["error"]["status"] == 403 => SourceFailure::AccessDenied,
+            Some("HTTP") if value["error"]["status"] == 401 => SourceFailure::LoginRequired,
+            Some("HTTP") if value["error"]["status"] == 404 => SourceFailure::NotFound,
+            Some("NOT_FOUND") => SourceFailure::NotFound,
             Some("TIMEOUT") => SourceFailure::Timeout,
             Some("LIMIT") => SourceFailure::Limit,
-            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "DNS" => SourceFailure::Dns,
+            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "DNS" => {
+                SourceFailure::Dns
+            }
             Some("PARSE") => SourceFailure::Parse,
-            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "CONNECTION" => SourceFailure::Connection,
-            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "RECEIVE_TIMEOUT" => SourceFailure::ReceiveTimeout,
+            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "CONNECTION" => {
+                SourceFailure::Connection
+            }
+            Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "RECEIVE_TIMEOUT" => {
+                SourceFailure::ReceiveTimeout
+            }
             Some("NETWORK") => SourceFailure::Network,
             Some("LOGIN_REQUIRED") => SourceFailure::LoginRequired,
             Some("CONFIG") => SourceFailure::Configuration,
             Some("UNSUPPORTED") => SourceFailure::Unsupported,
-            Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED" | "CLOUDFLARE") => SourceFailure::ConfirmationRequired,
+            Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED" | "CLOUDFLARE") => {
+                SourceFailure::ConfirmationRequired
+            }
             Some("CANCELLED") => SourceFailure::Cancelled,
             _ => SourceFailure::Unavailable,
         })
@@ -176,8 +289,31 @@ impl ChapterJob<'_> {
     ) -> Result<T> {
         self.request.check().map_err(|_| SourceFailure::Cancelled)?;
         let mut db = self.store.lock().map_err(storage)?;
-        queue::with_chapter(&mut db, self.source, self.work, self.chapter, self.root, self.selection, op)
-            .map_err(|_| SourceFailure::Storage)
+        queue::with_chapter(
+            &mut db,
+            self.source,
+            self.work,
+            self.chapter,
+            self.root,
+            self.selection,
+            op,
+        )
+        .map_err(|_| SourceFailure::Storage)
+    }
+    fn progress(&self, done: u64, total: u64, bytes: u64) -> Result<()> {
+        self.request.check().map_err(|_| SourceFailure::Cancelled)?;
+        let mut db = self.store.lock().map_err(storage)?;
+        queue::record_progress(
+            &mut db,
+            self.source,
+            self.work,
+            self.chapter,
+            self.selection,
+            done,
+            total,
+            bytes,
+        )
+        .map_err(|_| SourceFailure::Storage)
     }
     fn call(&self, method: &str, args: &[Value]) -> Result<Value> {
         let (_, value) = self.service.catalog.invoke(
@@ -189,7 +325,9 @@ impl ChapterJob<'_> {
         checked(value)
     }
     fn novel(&self) -> Result<u64> {
-        let body = self.service.novel_body(self.source, self.work, self.chapter, self.request)?;
+        let body = self
+            .service
+            .novel_body(self.source, self.work, self.chapter, self.request)?;
         let bytes = serde_json::to_vec(&body).map_err(|_| SourceFailure::Unsupported)?;
         self.write(|dir| atomic(dir, "text.json", |file| file.write_all(&bytes)))?;
         Ok(bytes.len() as u64)
@@ -232,15 +370,38 @@ impl ChapterJob<'_> {
             .partition(self.source, Purpose::Media)
             .map_err(|_| SourceFailure::Storage)?;
         let token = self.request.cancelled.child_token();
+        let last_report = std::sync::Mutex::new(None::<std::time::Instant>);
+        let report = |bytes, done, total| {
+            let mut last = last_report.lock().map_err(|_| park_media::Error::Storage)?;
+            if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) || done == total {
+                self.progress(done, total, bytes)
+                    .map_err(|_| park_media::Error::Storage)?;
+                *last = Some(std::time::Instant::now());
+            }
+            Ok(())
+        };
         let part = host.runtime.block_on(async {
             let save = park_media::download::save_with_browser(
-                host.transport.clone(), session, line.clone(), &dir, name, playlist, self.selection, self.source, host.browser.clone(), &token,
+                host.transport.clone(),
+                session,
+                line.clone(),
+                &dir,
+                name,
+                playlist,
+                self.selection,
+                self.source,
+                host.browser.clone(),
+                &token,
+                self.selection
+                    .map(|_| &report as park_media::download::MediaProgress<'_>),
             );
             tokio::pin!(save);
             if let Some(selection) = self.selection {
                 // 另一个进程也能重新选线。等待网络数据期间检测任务，取消后等传输退出再交还作品锁。
                 loop {
-                    if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), &mut save).await {
+                    if let Ok(result) =
+                        tokio::time::timeout(Duration::from_secs(1), &mut save).await
+                    {
                         return result.map_err(SourceFailure::from);
                     }
                     let current = {
@@ -260,12 +421,17 @@ impl ChapterJob<'_> {
             if part.parent() != Some(dir) {
                 return Err(queue::Error::Invalid);
             }
-            let file = dir.join(name);
+            let final_name = part
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".part"))
+                .unwrap_or(name);
+            let file = dir.join(final_name);
             io(fs::rename(&part, &file))?;
             let mut size = io(file.metadata())?.len();
-            if name.ends_with(".m3u8") {
-                for asset in
-                    crate::offline::local_playlist(dir, name).map_err(|_| queue::Error::Invalid)?
+            if final_name.ends_with(".m3u8") {
+                for asset in crate::offline::local_playlist(dir, final_name)
+                    .map_err(|_| queue::Error::Invalid)?
                 {
                     size = size
                         .checked_add(io(fs::metadata(asset))?.len())
@@ -276,21 +442,54 @@ impl ChapterJob<'_> {
         })
     }
     fn comic(&self, title: &str, workers: usize) -> Result<u64> {
-        let chapter = self.service.comic_pages(self.store, crate::ChapterKey {
-            source: self.source.into(), work_id: self.work.into(), chapter_id: self.chapter.into(),
-        }, self.request)?;
+        let chapter = self.service.comic_pages(
+            self.store,
+            crate::ChapterKey {
+                source: self.source.into(),
+                work_id: self.work.into(),
+                chapter_id: self.chapter.into(),
+            },
+            self.request,
+        )?;
         let pages = &chapter.pages;
         let dir = self.write(|dir| Ok(dir.to_owned()))?;
         let old = pending_comic(&dir);
-        let legacy: Vec<bool> = pages.iter().enumerate().map(|(index, page)| {
-            old.as_ref().is_some_and(|previous| accepts_legacy_page(previous, index)
-                && previous["pages"].get(index).is_some_and(|entry| page_identity(entry) == page_identity(page)))
-        }).collect();
-        let entries: Vec<Value> = pages.iter().map(|page| {
-            let fields = ["url", "token", "headers", "fallbacks", "cacheKey", "transform", "width", "height"];
-            Value::Object(fields.into_iter().filter_map(|field|
-                page.get(field).map(|value| (field.to_owned(), value.clone()))).collect())
-        }).collect();
+        let legacy: Vec<bool> = pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                old.as_ref().is_some_and(|previous| {
+                    accepts_legacy_page(previous, index)
+                        && previous["pages"]
+                            .get(index)
+                            .is_some_and(|entry| page_identity(entry) == page_identity(page))
+                })
+            })
+            .collect();
+        let entries: Vec<Value> = pages
+            .iter()
+            .map(|page| {
+                let fields = [
+                    "url",
+                    "token",
+                    "headers",
+                    "fallbacks",
+                    "cacheKey",
+                    "transform",
+                    "width",
+                    "height",
+                ];
+                Value::Object(
+                    fields
+                        .into_iter()
+                        .filter_map(|field| {
+                            page.get(field)
+                                .map(|value| (field.to_owned(), value.clone()))
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
         let bytes = serde_json::to_vec(&json!({"pages": entries, "legacy": legacy}))
             .map_err(|_| SourceFailure::Storage)?;
         self.write(|dir| {
@@ -301,6 +500,8 @@ impl ChapterJob<'_> {
             }
             Ok(())
         })?;
+        self.progress(0, pages.len() as u64, 0)?;
+        let counters = std::sync::Mutex::new((0u64, 0u64, std::time::Instant::now()));
         let cursor = AtomicUsize::new(0);
         let cancel = self.request.cancelled.child_token();
         let results = std::thread::scope(|threads| {
@@ -313,16 +514,25 @@ impl ChapterJob<'_> {
                             return Err(SourceFailure::Cancelled);
                         }
                         let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        if index >= pages.len() { break; }
-                        let item = self.image(
-                            &chapter,
-                            &dir,
-                            index,
-                            legacy[index],
-                            &cancel,
-                        );
+                        if index >= pages.len() {
+                            break;
+                        }
+                        let item = self.image(&chapter, &dir, index, legacy[index], &cancel);
                         match item {
-                            Ok((name, bytes)) => result.push((index, name, bytes)),
+                            Ok((name, bytes)) => {
+                                result.push((index, name, bytes));
+                                let mut count =
+                                    counters.lock().map_err(|_| SourceFailure::Storage)?;
+                                count.0 += 1;
+                                count.1 += bytes;
+                                if count.0 == 1
+                                    || count.0 == pages.len() as u64
+                                    || count.2.elapsed() >= Duration::from_millis(500)
+                                {
+                                    self.progress(count.0, pages.len() as u64, count.1)?;
+                                    count.2 = std::time::Instant::now();
+                                }
+                            }
                             Err(e) => {
                                 cancel.cancel();
                                 return Err(e);
@@ -445,7 +655,9 @@ impl SourceService {
             match queue::plan(&db, &source, &work) {
                 Ok(plan) => plan,
                 Err(_) => {
-                    let _ = queue::record_failure(&mut db, &source, &work, None);
+                    if !request.cancelled.is_cancelled() {
+                        let _ = queue::record_failure(&mut db, &source, &work, None, "STORAGE");
+                    }
                     return Err(SourceFailure::Storage);
                 }
             }
@@ -467,30 +679,144 @@ impl SourceService {
                     selection,
                     request: &request,
                 };
-                let (bytes, video) = match plan.media.as_str() {
-                    "comic" => (job.comic(title, pages.clamp(1, 8) as usize)?, None),
-                    "novel" => (job.novel()?, None),
-                    "video" => {
-                        let (size, path) = job.video(&plan)?;
-                        (size, Some(path))
-                    }
-                    "bundle" => (job.bundle(&plan)?, None),
-                    _ => return Err(SourceFailure::Unsupported),
-                };
+                let (bytes, video) = retry_transfer(&request, || {
+                    // 每次重试都核对暂停、删除和换线，不能用旧计划重新排队。
+                    job.write(|_| Ok(()))?;
+                    Ok(match plan.media.as_str() {
+                        "comic" => (job.comic(title, pages.clamp(1, 8) as usize)?, None),
+                        "novel" => (job.novel()?, None),
+                        "video" => {
+                            let (size, path) = job.video(&plan)?;
+                            (size, Some(path))
+                        }
+                        "bundle" => (job.bundle(&plan)?, None),
+                        _ => return Err(SourceFailure::Unsupported),
+                    })
+                })?;
                 request.check().map_err(|_| SourceFailure::Cancelled)?;
                 let mut db = store.lock().map_err(storage)?;
-                complete = queue::finish_chapter(&mut db, &source, &work, chapter, bytes, video.as_deref(), selection)
-                    .map_err(|_| SourceFailure::Storage)?;
+                complete = queue::finish_chapter(
+                    &mut db,
+                    &source,
+                    &work,
+                    chapter,
+                    bytes,
+                    video.as_deref(),
+                    selection,
+                )
+                .map_err(|_| SourceFailure::Storage)?;
             }
             Ok(complete)
         })();
-        if result.is_err() && !request.cancelled.is_cancelled() {
+        if let Err(error) = &result {
+            if request.cancelled.is_cancelled() {
+                return Err(SourceFailure::Cancelled);
+            }
             let mut db = store.lock().map_err(storage)?;
-            if !queue::record_failure(&mut db, &source, &work, selection).map_err(|_| SourceFailure::Storage)? {
+            if matches!(error, SourceFailure::Cancelled) {
+                return Ok(false);
+            }
+            let code = source_failure_code(error);
+            if !queue::record_failure(&mut db, &source, &work, selection, code)
+                .map_err(|_| SourceFailure::Storage)?
+            {
                 // 书库已接受其他窗口的选择，由调度器领取最新任务。
                 return Ok(false);
             }
         }
         result
+    }
+}
+
+/// Android 下载由前台服务持有，等待期间保留任务状态和工作锁，取消立即退出。
+pub(super) fn retry_transfer<T>(
+    request: &Request,
+    mut run: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut retries = 0;
+    loop {
+        request.check().map_err(|_| SourceFailure::Cancelled)?;
+        match run() {
+            Err(
+                SourceFailure::Network
+                | SourceFailure::Connection
+                | SourceFailure::Dns
+                | SourceFailure::Timeout
+                | SourceFailure::ReceiveTimeout
+                | SourceFailure::Unavailable,
+            ) if cfg!(target_os = "android") && retries < 5 => {
+                for _ in 0..(10 << retries) {
+                    request.check().map_err(|_| SourceFailure::Cancelled)?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                retries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+pub(super) fn source_failure_code(error: &SourceFailure) -> &'static str {
+    match error {
+        SourceFailure::Network => "NETWORK",
+        SourceFailure::Connection => "CONNECTION",
+        SourceFailure::ReceiveTimeout => "RECEIVE_TIMEOUT",
+        SourceFailure::FirewallBlocked => "FIREWALL_BLOCKED",
+        SourceFailure::Unavailable => "UNAVAILABLE",
+        SourceFailure::Cancelled => "CANCELLED",
+        SourceFailure::Unsupported => "UNSUPPORTED",
+        SourceFailure::Storage => "STORAGE",
+        SourceFailure::LoginRequired => "LOGIN_REQUIRED",
+        SourceFailure::Configuration => "CONFIGURATION",
+        SourceFailure::ConfirmationRequired => "CONFIRMATION_REQUIRED",
+        SourceFailure::Timeout => "TIMEOUT",
+        SourceFailure::Parse => "PARSE",
+        SourceFailure::Dns => "DNS",
+        SourceFailure::Limit => "LIMIT",
+        SourceFailure::AccessDenied => "ACCESS_DENIED",
+        SourceFailure::NotFound => "NOT_FOUND",
+    }
+}
+
+#[cfg(test)]
+mod request_failure_tests {
+    use super::*;
+
+    fn response(code: &str, status: Option<u16>) -> Result<Value> {
+        checked(json!({"ok": false, "error": {"code": code, "status": status}}))
+    }
+
+    #[test]
+    fn ordinary_http_failures_are_not_confirmation_requests() {
+        assert!(matches!(
+            response("HTTP", Some(401)),
+            Err(SourceFailure::LoginRequired)
+        ));
+        assert!(matches!(
+            response("HTTP", Some(403)),
+            Err(SourceFailure::AccessDenied)
+        ));
+        assert!(matches!(
+            response("BLOCKED", Some(403)),
+            Err(SourceFailure::AccessDenied)
+        ));
+        // Some plugins report a known denial without duplicating the HTTP code.
+        assert!(matches!(
+            response("BLOCKED", None),
+            Err(SourceFailure::AccessDenied)
+        ));
+        assert!(matches!(
+            response("HTTP", Some(404)),
+            Err(SourceFailure::NotFound)
+        ));
+        assert!(matches!(
+            response("NOT_FOUND", None),
+            Err(SourceFailure::NotFound)
+        ));
+        assert!(matches!(response("PARSE", None), Err(SourceFailure::Parse)));
+        assert!(matches!(
+            response("HTTP", None),
+            Err(SourceFailure::Unavailable)
+        ));
     }
 }

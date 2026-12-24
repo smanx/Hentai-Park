@@ -11,23 +11,12 @@ import { MaintenanceStatus } from './maintenance-status.js';
 import { resolveThemePreference, setThemeMode } from './native.js';
 import { PageHeader, StateView, errorMessage, useAsync } from './page-ui.js';
 import { PreferenceFields, comicKeys, novelKeys } from './preference-fields.js';
+import { TavernConnectionEditor } from './tavern-connections.js';
 import { RuntimeSettings } from './runtime-settings.js';
 import { StorageControls } from './storage-controls.js';
 
-export const settingsSectionTitles = {
-  appearance: '外观',
-  reading: '阅读',
-  shortVideo: '短视频',
-  shelf: '收藏与下载',
-  search: '搜索与翻译',
-  network: '网络',
-  privacy: '隐私与安全',
-  subscriptions: '订阅与通知',
-  filter: '内容过滤',
-  storage: '存储',
-  backup: '备份',
-  about: '关于',
-} as const;
+import { settingsSectionTitles } from './app/app-context.js';
+export { settingsSectionTitles };
 
 const SEED_PRESETS = ['#2f6fae', '#6366f1', '#ec4899', '#10b981', '#f59e0b', '#8b5cf6'];
 
@@ -283,22 +272,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     { title: '酒馆', keys: ['tavernAssets','tavernEdits', 'tavernConversations', 'tavernConnections', 'worldbookTerms'] },
     { title: '隐私与安全', keys: ['tavernConnectionSecrets', 'accounts', 'cookies'] },
   ];
-  const sections = [
-    'appearance',
-    'reading',
-    'shortVideo',
-    'shelf',
-    'search',
-    'network',
-    'privacy',
-    'subscriptions',
-    'filter',
-    'storage',
-    'backup',
-    'about',
-  ] as const;
-  type Section = (typeof sections)[number];
-  const section = sections.includes(requested as Section) ? (requested as Section) : undefined;
+  type Section = keyof typeof settingsSectionTitles;
+  const section = Object.hasOwn(settingsSectionTitles, requested) ? requested as Section : undefined;
   const active: Section = section ?? 'appearance';
   const titles = settingsSectionTitles;
 
@@ -338,11 +313,13 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       ' · ' +
       (languageNames[String(settings.language ?? '')] ?? t('跟随系统')),
     reading: t('朗读速度') + ' · ' + String(settings.novelSpeechRate ?? 1) + '×',
+    playback: t('音视频播放'),
+    tavern: t('酒馆'),
     shortVideo: t('预加载') + ' ' + String(settings.shortVideoPreloadCount ?? 3) + ' · ' + t('保留已看') + ' ' + String(settings.shortVideoRetainedCount ?? 2),
     shelf: t('下载') + ' · ' + t('管理分类'),
     search: t('启用内容和多语言搜索翻译'),
-    network: t('管理站点与验证状态'),
-    privacy: [settings.coverBlur ? t('模糊封面') : '', settings.appLockEnabled ? t('应用锁') : ''].filter(Boolean).join(' · '),
+    network: t('省流量模式') + ' · ' + t('图片同时加载数'),
+    privacy: [settings.incognito ? t('无痕模式') : '', settings.coverBlur ? t('模糊封面') : '', settings.appLockEnabled ? t('应用锁') : ''].filter(Boolean).join(' · '),
     storage: t('缓存与本地数据'),
     subscriptions: t(settings.subscriptionsEnabled === false ? '已关闭' : '自动检查'),
     filter: t('屏蔽词'),
@@ -353,7 +330,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   const groups: Array<{ title: string; items: Array<{ key: string; title: string; href: string }> }> = [
     {
       title: '使用',
-      items: ['appearance', 'reading', 'shortVideo', 'shelf', 'search'].map((key) => ({
+      items: ['appearance', 'reading', 'playback', 'shortVideo', 'shelf', 'search', 'tavern'].map((key) => ({
         key,
         title: titles[key as Section],
         href: '/settings?section=' + key,
@@ -481,7 +458,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           </label>
 
           <PreferenceFields
-            keys={['gridColumns', 'albumColumns', 'albumCollapsed']}
+            keys={['gridColumns', 'previewColumns', 'albumColumns', 'albumCollapsed']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -537,26 +514,27 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               </label>
             </div>
           </details>
-          <details className="preference-settings-group">
-            <summary>{t('音视频播放')}</summary>
-            <div className="preference-group-fields">
-              <PreferenceFields
-                keys={['shortVideoPreloadCount', 'shortVideoRetainedCount', 'voiceBackgroundPlayback', 'playbackRate', 'danmakuArea']}
-                settings={settings}
-                onChange={(patch) => setSettings({ ...settings, ...patch })}
-              />
-            </div>
-          </details>
           {saveButton}
         </section>
       );
       break;
 
+    case 'tavern':
+      content = (
+        <section className="settings-panel">
+          <TavernConnectionEditor />
+        </section>
+      );
+      break;
+
+    case 'playback':
     case 'shortVideo':
       content = (
         <section className="settings-panel">
           <PreferenceFields
-            keys={['shortVideoPreloadCount', 'shortVideoRetainedCount', 'playbackRate', 'danmakuArea', 'voiceBackgroundPlayback']}
+            keys={active === 'shortVideo'
+              ? ['shortVideoPreloadCount', 'shortVideoRetainedCount']
+              : ['playbackRate', 'danmakuArea', 'voiceBackgroundPlayback']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -614,8 +592,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       content = (
         <>
           <section className="settings-panel">
-            {field('onlineSearchSuggestions', '在线搜索联想', settings.onlineSearchSuggestions === true)}
-            <p>{t('开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}</p>
             <PreferenceFields
               keys={['autoTranslateContent', 'tagDownloadReminders']}
               settings={settings}
@@ -629,7 +605,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             <CollectionPreferences kind="sources" settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
             {saveButton}
             {field('contentTranslationEnabled', '启用内容和多语言搜索翻译', settings.contentTranslationEnabled === true)}
-            <p>{t('手动翻译或启用自动翻译后，将相应文字发送至Google翻译服务；原文始终保留。')}</p>
+            <p>{t('手动或自动翻译时，文字会发送至 Google 翻译。若遇限流或连接故障，文字会发送至微软翻译。原文始终保留。')}</p>
           </section>
           <LanguageTools />
         </>
@@ -640,7 +616,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       content = (
         <section className="settings-panel">
           <PreferenceFields
-            keys={['dataSavingMode', 'imageConcurrency', 'cacheLimitMb', 'autoSourceUpdates']}
+            keys={['dataSavingMode', 'imageConcurrency', 'autoSourceUpdates']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -661,6 +637,22 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'privacy':
       content = (
         <section className="settings-panel">
+          <label className="settings-toggle settings-incognito">
+            <span>
+              <strong>{t('无痕模式')}</strong>
+              <small>{t('暂停记录历史、阅读进度与已读状态')}</small>
+              <small>{t('暂停在线联想和自动联网检查。酒馆临时会话不会保存。')}</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={settings.incognito === true}
+              disabled={busy || external}
+              onChange={(event) => void immediateSetting('incognito', event.target.checked)}
+            />
+          </label>
+          {field('onlineSearchSuggestions', '在线搜索联想', settings.onlineSearchSuggestions === true)}
+          <p>{t('开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}</p>
           {field('coverBlur', '模糊封面', settings.coverBlur === true)}
           {field('appLockEnabled', '启用应用锁', settings.appLockEnabled === true)}
           {settings.appLockEnabled === true && (
@@ -734,7 +726,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <section className="settings-panel">
           {field('subscriptionsEnabled', '启用后台订阅检查', settings.subscriptionsEnabled !== false)}
           <RuntimeSettings settings={settings} onChange={setSettings} section="subscriptions" />
-          {field('notificationsEnabled', '页面内订阅更新通知', settings.notificationsEnabled === true)}
+          {field('notificationsEnabled', '订阅更新通知', settings.notificationsEnabled === true)}
           <div className="action-row">
             {saveButton}
             <a className="chip" href="/subscriptions" onClick={link}>
@@ -778,7 +770,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <StorageControls />
           <MaintenanceStatus />
           <PreferenceFields
-            keys={['cacheLimitMb', 'dataSavingMode']}
+            keys={['cacheLimitMb']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
@@ -963,21 +955,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               </div>
             ) : null}
             <aside className="settings-index" aria-label={t('设置分组')}>
-              {section ? <h2>{t('设置')}</h2> : <PageHeader title={t('我的')} />}
-              <label className="settings-toggle settings-incognito">
-                <span>
-                  <strong>{t('无痕模式')}</strong>
-                  <small>{t('暂停记录历史、阅读进度与已读状态')}</small>
-                  <small>{t('暂停在线联想和自动联网检查。酒馆临时会话不会保存。')}</small>
-                </span>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={settings.incognito === true}
-                  disabled={busy || external}
-                  onChange={(event) => void immediateSetting('incognito', event.target.checked)}
-                />
-              </label>
+              {section ? <h2>{t('设置')}</h2> : <PageHeader title={t('设置')} />}
               {groups.map((group) => (
                 <section className="settings-index-group" key={group.title}>
                   <h2>{t(group.title)}</h2>
@@ -1002,9 +980,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               ))}
             </aside>
             <div className="settings-section-content">
-              <a className="settings-back" href="/settings" onClick={link}>
-                {t('设置')}
-              </a>
               {section ? <PageHeader title={t(titles[active])} /> : <h2>{t(titles[active])}</h2>}
               {content}
             </div>

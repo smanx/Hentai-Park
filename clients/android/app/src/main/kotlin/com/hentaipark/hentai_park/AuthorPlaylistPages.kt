@@ -16,6 +16,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogWindowProvider
@@ -29,8 +31,8 @@ import uniffi.park_ffi.OfflineChapter
 import uniffi.park_ffi.ProgressStore
 
 @Composable
-private fun PlaylistPosition(store: ProgressStore, prefs: ReaderPreferences, list: AuthorPlaylist) {
-    val seconds by produceState(0L, list.source, list.current) {
+private fun PlaylistPosition(store: ProgressStore, prefs: ReaderPreferences, list: AuthorPlaylist, refreshKey: Int = 0) {
+    val seconds by produceState(0L, list.source, list.current, refreshKey) {
         value = withContext(Dispatchers.IO) { store.detailResume(list.source, list.current)?.position ?: 0L }
     }
     Text(prefs.tr("第 {current} 条 / 共 {total} 条 · {time}", mapOf(
@@ -78,7 +80,7 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                 while (!collector.complete) {
                     val options = JSONObject().put("page", collector.page).put("cursor", collector.cursor)
                         .put("options", JSONObject()).put("common", JSONObject())
-                    val data = reader.read(context, prefs.proxy) { service, request ->
+                    val data = reader.read(context) { service, request ->
                         service.browse(source, BrowseMethod.SEARCH_LINK, JSONArray().put(url).put(options).toString(), request)
                     }
                     collector.append(JSONObject(data))
@@ -128,16 +130,17 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                 linkHeader = {
                     val saved = playlists.lists[source to url]?.visible(prefs)
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        Text(author, style = MaterialTheme.typography.headlineSmall)
+                        Text(author, style = MaterialTheme.typography.titleLarge,
+                            fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
                         if (saved != null) PlaylistPosition(store, prefs, saved)
                         if (collection != null || failure != null)
                             Text(prefs.tr("已找到 {count} 条视频", mapOf("count" to count.toString())))
                         failure?.let { Text(prefs.tr(it)) }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             when {
-                                collection != null -> OutlinedButton(onClick = { collection?.cancel() }) { Text(prefs.tr("取消")) }
-                                loaded == false -> TextButton(onClick = { attempt++ }) { Text(prefs.tr("重试")) }
-                                failure != null -> FilledTonalButton(onClick = { collect(shouldPlay, retry = true) }) { Text(prefs.tr("重试")) }
+                                collection != null -> ParkTool(prefs.tr("取消"), R.drawable.close_action) { collection?.cancel() }
+                                loaded == false -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { attempt++ }
+                                failure != null -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { collect(shouldPlay, retry = true) }
                                 saved == null -> Button(enabled = loaded == true, onClick = { collect(true) }) {
                                     Icon(painterResource(R.drawable.play_action), contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
@@ -153,8 +156,8 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                                     Spacer(Modifier.width(4.dp))
                                     Text(prefs.tr("继续播放"))
                                 }
-                                if (failure == null) OutlinedButton(enabled = !prefs.incognito, onClick = { collect(false) }) {
-                                    Text(prefs.tr("更新列表"))
+                                if (failure == null) ParkTool(prefs.tr("更新列表"), R.drawable.refresh_action, enabled = !prefs.incognito) {
+                                    collect(false)
                                 }
                             }
                         }
@@ -168,10 +171,9 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
 
 @Composable
 private fun PlaylistHeader(title: String, prefs: ReaderPreferences, close: () -> Unit, action: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = close) { Icon(painterResource(R.drawable.back_action), prefs.tr("返回")) }
-        Text(title, Modifier.weight(1f).padding(start = 20.dp), style = MaterialTheme.typography.titleMedium,
-            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+    Row(Modifier.fillMaxWidth().padding(horizontal = ParkGap.xs), verticalAlignment = Alignment.CenterVertically) {
+        ParkBackButton(prefs, onClick = close)
+        ParkBarTitle(title)
         action?.invoke()
     }
 }
@@ -181,6 +183,7 @@ internal fun SavedAuthorPlaylists(store: ProgressStore, prefs: ReaderPreferences
     val playlists = prefs.authorPlaylists
     var attempt by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf<AuthorPlaylist?>(null) }
+    var refreshKey by remember { mutableIntStateOf(0) }
     val loaded by produceState<Boolean?>(null, attempt) {
         value = null
         value = try { playlists.load(); true }
@@ -189,7 +192,7 @@ internal fun SavedAuthorPlaylists(store: ProgressStore, prefs: ReaderPreferences
     }
     val listState = rememberLazyListState()
     selected?.let {
-        AuthorPlaylistPlayer(store, prefs, it) { selected = null }
+        AuthorPlaylistPlayer(store, prefs, it) { selected = null; refreshKey++ }
         return
     }
     BackHandler(onBack = close)
@@ -197,13 +200,13 @@ internal fun SavedAuthorPlaylists(store: ProgressStore, prefs: ReaderPreferences
         PlaylistHeader(prefs.tr("播放列表"), prefs, close)
         val visible = playlists.lists.values.mapNotNull { it.visible(prefs) }
         when {
-            loaded == null -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+            loaded == null -> PageLoading()
             loaded == false -> Failure("加载失败", prefs::tr) { attempt++ }
             visible.isEmpty() -> Text(prefs.tr("没有播放列表"), Modifier.padding(16.dp))
             else -> LazyColumn(state = listState) {
                 itemsIndexed(visible, key = { _, row -> JSONArray().put(row.source).put(row.url).toString() }) { _, row ->
-                    ListItem(headlineContent = { Text(row.author) }, supportingContent = { PlaylistPosition(store, prefs, row) },
-                        leadingContent = { Icon(painterResource(R.drawable.play_action), contentDescription = null) },
+                    ListItem(headlineContent = { Text(row.author) }, supportingContent = { PlaylistPosition(store, prefs, row, refreshKey) },
+                        leadingContent = { Icon(painterResource(R.drawable.playlist_play), contentDescription = null) },
                         modifier = Modifier.clickable { selected = row })
                 }
             }
@@ -264,13 +267,13 @@ private fun AuthorPlaylistPlayer(store: ProgressStore, prefs: ReaderPreferences,
         value = null
         try {
             val args = JSONArray().put(id).put(item).toString()
-            val detail = JSONObject(reader.read(context, prefs.proxy) { service, request ->
+            val detail = JSONObject(reader.read(context) { service, request ->
                 service.browse(playlist.source, BrowseMethod.DETAIL, args, request)
             })
             val title = detail.getString("title")
             require(detail.optString("id", id) == id && title.isNotBlank())
             require(prefs.contentFilter().use { it.matchItem(playlist.source, detail) } == null)
-            val manifest = JSONObject(sourceCall(context, prefs.proxy) { service, request -> service.sourceManifest(playlist.source, request) })
+            val manifest = JSONObject(sourceCall(context) { service, request -> service.sourceManifest(playlist.source, request) })
             val chapters = detail.optJSONArray("chapters").objects().mapNotNull { chapter ->
                 chapter.optString("id").takeIf(String::isNotBlank)?.let { OfflineChapter(it, chapter.optString("title").ifBlank { title }) }
             }.ifEmpty { listOf(OfflineChapter(detail.optString("singleChapterId").ifBlank { "_" }, title)) }
@@ -299,7 +302,7 @@ private fun AuthorPlaylistPlayer(store: ProgressStore, prefs: ReaderPreferences,
         if (media?.isFailure == true) {
             Failure("加载失败", prefs::tr) { attempt++ }
             actions.next?.let { skip -> TextButton(onClick = skip) { Text(prefs.tr("跳过")) } }
-        } else CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+        } else PageLoading()
         if (saveFailed) Text(prefs.tr("保存失败"))
     }
     if (choosing) {
@@ -317,7 +320,13 @@ private fun AuthorPlaylistPlayer(store: ProgressStore, prefs: ReaderPreferences,
                         val seconds by produceState<Long?>(null, workId) {
                             value = withContext(Dispatchers.IO) { store.detailResume(playlist.source, workId)?.position }
                         }
-                        ListItem(headlineContent = { Text(entry.getString("title")) },
+                        ListItem(headlineContent = {
+                            Text(
+                                entry.getString("title"),
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                             leadingContent = { Text((index + 1).toString(), Modifier.widthIn(min = 24.dp)) },
                             supportingContent = seconds?.let { time -> { Text(playlistTime(time)) } },
                             colors = ListItemDefaults.colors(
@@ -337,7 +346,11 @@ private fun AuthorPlaylistPlayer(store: ProgressStore, prefs: ReaderPreferences,
                 window?.setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
                 onDispose { if (window != null && previous != null) window.setGravity(previous) }
             }
-            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerHigh) { content() }
+            Surface(
+                modifier = Modifier.widthIn(max = 360.dp),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) { content() }
         } else ModalBottomSheet(onDismissRequest = dismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
             content()

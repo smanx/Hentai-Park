@@ -36,7 +36,7 @@ public sealed class AppSettings
             [SettingsDomain.Appearance] =
             [
                 "themeMode", "seedColor", "useSystemAccent", "language", "refreshRate",
-                "gridColumns", "albumColumns", "albumCollapsed", "desktopScale",
+                "gridColumns", "previewColumns", "albumColumns", "albumCollapsed", "desktopScale",
                 "domainOrder", "homeCategories", "homeDimension", "homeMedia",
                 "homeSources", "homeSourceOrder", "homeExpandedDomains", "homeHiddenSources",
             ],
@@ -60,7 +60,7 @@ public sealed class AppSettings
             [SettingsDomain.Video] = ["danmakuArea", "voiceBackgroundPlayback"],
             [SettingsDomain.Network] =
             [
-                "dataSavingMode", "proxy", "imageConcurrency", "cacheLimitMb",
+                "dataSavingMode", "siteDnsFallback", "imageConcurrency", "cacheLimitMb",
                 "downloadConcurrency", "downloadSiteConcurrency", "downloadTaskConcurrency",
                 "downloadWifiOnly", "downloadDirectory", "pdfPagesPerFile",
             ],
@@ -81,12 +81,13 @@ public sealed class AppSettings
             [SettingsDomain.Subscriptions] =
             [
                 "subscriptionUpdateHours", "subscriptionNotifications", "subscriptionNotificationPreview",
+                "tavernApiBase", "tavernModel", "tavernTemperature", "tavernMaxTokens",
             ],
             [SettingsDomain.Search] =
             [
                 "rememberedFilters", "rankingSelection", "searchHistories", "tagDownloadReminders",
                 "tagDownloadIgnoredSources", "aggregateExcluded", "autoTranslateContent",
-                "translateEngine", "translateTargets",
+                "translateEngine", "translateTargets", "onlineSearchSuggestions",
             ],
             [SettingsDomain.Filter] =
             [
@@ -178,11 +179,15 @@ public sealed class AppSettings
             throw;
         }
 
+        var values = parsed as JsonObject ?? [];
+        // Windows follows the system proxy. Retire any legacy address and credentials.
+        var removedProxy = values.Remove("proxy");
         lock (_lock)
         {
-            ReplaceValuesLocked(parsed as JsonObject ?? []);
+            ReplaceValuesLocked(values);
             FreshInstall = _values.Count == 0;
         }
+        if (removedProxy) await FlushAsync(ct).ConfigureAwait(false);
     }
 
     public JsonObject? RememberedFilters(string scope)
@@ -221,6 +226,18 @@ public sealed class AppSettings
 
     public bool AllowsGameReply(string source) => GetStringList("replyWithoutAsking").Contains(source, StringComparer.Ordinal);
 
+    public IReadOnlyList<string> GameReplyPermissions => GetStringList("replyWithoutAsking");
+
+    public void RevokeGameReply(string source)
+    {
+        lock (_lock)
+        {
+            var allowed = GetStringList("replyWithoutAsking");
+            if (allowed.RemoveAll(item => item == source) == 0) return;
+            SetNode("replyWithoutAsking", new JsonArray(allowed.Select(value => JsonValue.Create(value)).ToArray()));
+        }
+    }
+
     public void RememberGameReply(string source)
     {
         lock (_lock)
@@ -241,6 +258,12 @@ public sealed class AppSettings
             else all[scope] = preset.DeepClone();
             SetNode("rememberedFilters", all);
         }
+    }
+
+    public int DesktopScale
+    {
+        get => Math.Clamp(GetInt32("desktopScale", 100), 75, 200);
+        set => Set("desktopScale", Math.Clamp(value, 75, 200));
     }
 
     public string ThemeMode
@@ -287,6 +310,16 @@ public sealed class AppSettings
         set => Set("gridColumns", Math.Clamp(value, 0, 10));
     }
 
+    public int PreviewColumns
+    {
+        get
+        {
+            var count = GetInt32("previewColumns", 6);
+            return count is >= 2 and <= 8 ? count : 6;
+        }
+        set => Set("previewColumns", Math.Clamp(value, 2, 8));
+    }
+
     public int AlbumColumns
     {
         get => Math.Clamp(GetInt32("albumColumns", 3), 1, 6);
@@ -304,6 +337,10 @@ public sealed class AppSettings
         get => GetString("homeDimension", "all");
         set => Set("homeDimension", value);
     }
+
+    public bool AutoDownloadNew { get => GetBool("autoDownloadNew", false); set => Set("autoDownloadNew", value); }
+    public double NovelSpeechRate { get => Math.Clamp(GetDouble("novelSpeechRate", .5), .2, .8); set => Set("novelSpeechRate", value); }
+    public int NovelAutoScroll { get => Math.Clamp(GetInt32("novelAutoScroll", 30), 10, 100); set => Set("novelAutoScroll", value); }
 
     public string HomeMedia
     {
@@ -415,10 +452,10 @@ public sealed class AppSettings
         set => Set("logMode", value ? "redacted" : "full");
     }
 
-    public string Proxy
+    public bool SiteDnsFallback
     {
-        get => GetString("proxy", string.Empty);
-        set => Set("proxy", value.Trim());
+        get => GetBool("siteDnsFallback", false);
+        set => Set("siteDnsFallback", value);
     }
 
     public bool DataSavingMode
@@ -479,6 +516,12 @@ public sealed class AppSettings
     {
         get => GetBool("incognito", false);
         set => Set("incognito", value);
+    }
+
+    public bool OnlineSearchSuggestions
+    {
+        get => GetBool("onlineSearchSuggestions", false);
+        set => Set("onlineSearchSuggestions", value);
     }
 
     public string LibrarySort { get => GetString("librarySort", "added"); set => Set("librarySort", value); }
@@ -549,6 +592,23 @@ public sealed class AppSettings
         set => Set("subscriptionUpdateHours", Math.Max(0, value));
     }
 
+    public bool SubscriptionNotifications
+    {
+        get => GetBool("subscriptionNotifications", false);
+        set => Set("subscriptionNotifications", value);
+    }
+
+    public bool SubscriptionNotificationPreview
+    {
+        get => GetBool("subscriptionNotificationPreview", false);
+        set => Set("subscriptionNotificationPreview", value);
+    }
+
+    public string TavernApiBase { get => GetString("tavernApiBase", "https://api.openai.com/v1"); set => Set("tavernApiBase", value.Trim()); }
+    public string TavernModel { get => GetString("tavernModel", string.Empty); set => Set("tavernModel", value.Trim()); }
+    public double TavernTemperature { get => Math.Clamp(GetDouble("tavernTemperature", 0.8), 0, 2); set => Set("tavernTemperature", Math.Clamp(value, 0, 2)); }
+    public int TavernMaxTokens { get => Math.Clamp(GetInt32("tavernMaxTokens", 2048), 1, 32768); set => Set("tavernMaxTokens", Math.Clamp(value, 1, 32768)); }
+
     public Task AddBlockedTagAsync(string value)
     {
         lock (_lock)
@@ -559,6 +619,11 @@ public sealed class AppSettings
         }
     }
 
+    public JsonObject BlockPresets
+    {
+        get { lock (_lock) return _values["blockPresets"]?.DeepClone() as JsonObject ?? new(); }
+        set => SetNode("blockPresets", value.DeepClone());
+    }
     public JsonObject BlockedIdentities(bool authors)
     {
         lock (_lock)
@@ -683,6 +748,7 @@ public sealed class AppSettings
                 await restore().ConfigureAwait(false);
                 var contents=await File.ReadAllTextAsync(AppPaths.SettingsFile,CancellationToken.None).ConfigureAwait(false);
                 var loaded=JsonNode.Parse(contents) as JsonObject ?? throw new JsonException();
+                var removedProxy = loaded.Remove("proxy");
                 bool coversChanged,privacyChanged;
                 lock (_lock)
                 {
@@ -695,6 +761,7 @@ public sealed class AppSettings
                     privacyChanged=oldPrivate!=Incognito;
                     FreshInstall=false;
                 }
+                if (removedProxy) await WriteCurrentAsync(CancellationToken.None).ConfigureAwait(false);
                 if(coversChanged)CoverPrivacyChanged?.Invoke();
                 if(privacyChanged)HistoryPrivacyChanged?.Invoke();
             });
@@ -725,7 +792,11 @@ public sealed class AppSettings
                 byCategory[category] is JsonValue value && value.TryGetValue<string>(out var source) ? source : "";
     }
 
-    public bool AskCategoryOnFavorite => GetBool("askCategoryOnFavorite", false);
+    public bool AskCategoryOnFavorite
+    {
+        get => GetBool("askCategoryOnFavorite", false);
+        set => Set("askCategoryOnFavorite", value);
+    }
 
     private bool GetBool(string key, bool fallback)
     {

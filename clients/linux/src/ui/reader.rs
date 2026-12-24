@@ -18,14 +18,74 @@ pub(super) struct Pixels {
     pub(super) metadata: String,
 }
 
-impl Pixels {
-    pub(super) fn decode(image: Arc<PageImage>, thumbnail: bool) -> UiResult<Self> {
-        Self::decode_region(image, thumbnail, None)
+#[derive(Default, Clone, Copy)]
+struct PageFilter {
+    grayscale: bool,
+    invert: bool,
+    dim: f64,
+    warm: f64,
+}
+
+impl PageFilter {
+    fn read(app: &App) -> Self {
+        Self {
+            grayscale: app.pref_bool("readerGrayscale"),
+            invert: app.pref_bool("readerInvert"),
+            dim: app.pref_f64("readerDim").unwrap_or_default().clamp(0., 0.8),
+            warm: app
+                .pref_f64("readerWarm")
+                .unwrap_or_default()
+                .clamp(0., 0.5),
+        }
     }
-    pub(super) fn decode_region(
+
+    // Work on decoded page bytes only. Keep alpha, caches and exports intact.
+    fn apply(self, bytes: &mut [u8], channels: usize) {
+        if !self.grayscale && !self.invert && self.dim == 0. && self.warm == 0. {
+            return;
+        }
+        let mut table = [[0u8; 256]; 3];
+        for (channel, tint) in [255., 152., 0.].into_iter().enumerate() {
+            for (index, value) in table[channel].iter_mut().enumerate() {
+                let base = if self.invert { 255 - index } else { index };
+                *value = (base as f64 * (1. - self.dim) * (1. - self.warm) + tint * self.warm)
+                    .round() as u8;
+            }
+        }
+        for pixel in bytes.chunks_exact_mut(channels) {
+            if self.grayscale {
+                let y = (54 * u32::from(pixel[0])
+                    + 183 * u32::from(pixel[1])
+                    + 19 * u32::from(pixel[2])
+                    + 128)
+                    >> 8;
+                pixel[..3].fill(y as u8);
+            }
+            for c in 0..3 {
+                pixel[c] = table[c][pixel[c] as usize];
+            }
+        }
+    }
+}
+
+impl Pixels {
+    pub(super) fn decode_cover(
         image: Arc<PageImage>,
         thumbnail: bool,
         region: Option<[u32; 4]>,
+        blur: bool,
+    ) -> UiResult<Self> {
+        Self::decode_with(image, thumbnail, region, blur, PageFilter::default())
+    }
+    fn page(image: Arc<PageImage>, filter: PageFilter) -> UiResult<Self> {
+        Self::decode_with(image, false, None, false, filter)
+    }
+    fn decode_with(
+        image: Arc<PageImage>,
+        thumbnail: bool,
+        region: Option<[u32; 4]>,
+        blur: bool,
+        filter: PageFilter,
     ) -> UiResult<Self> {
         let path = image.path().map_err(|_| "加载失败")?;
         let open = || {
@@ -61,19 +121,22 @@ impl Pixels {
         } else {
             bitmap
         };
-        let bitmap = if thumbnail {
-            bitmap.thumbnail(240, 192)
+        let bitmap = if blur {
+            bitmap.thumbnail(28, 32).blur(2.8)
+        } else if thumbnail {
+            bitmap.thumbnail(640, 720)
         } else {
             bitmap
         };
         let width = bitmap.width() as i32;
         let height = bitmap.height() as i32;
         let alpha = bitmap.color().has_alpha();
-        let (stride, bytes) = if alpha {
+        let (stride, mut bytes) = if alpha {
             (4, bitmap.into_rgba8().into_raw())
         } else {
             (3, bitmap.into_rgb8().into_raw())
         };
+        filter.apply(&mut bytes, stride);
         Ok(Self {
             width,
             height,
@@ -111,15 +174,35 @@ pub fn offline_novel(
     novel(parent, app, key, title, true);
 }
 
-fn reader_window(parent: &gtk::ApplicationWindow, title: &str) -> gtk::Window {
-    gtk::Window::builder()
+fn reader_window(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    keep_screen_on: bool,
+) -> gtk::Window {
+    let window = gtk::Window::builder()
         .title(title)
         .transient_for(parent)
         .destroy_with_parent(true)
         .modal(true)
         .default_width(900)
         .default_height(720)
-        .build()
+        .build();
+    if keep_screen_on {
+        if let Some(application) = parent.application() {
+            let cookie = application.inhibit(
+                Some(parent),
+                gtk::ApplicationInhibitFlags::IDLE,
+                Some("HentaiPark reader"),
+            );
+            if cookie != 0 {
+                window.connect_close_request(move |_| {
+                    application.uninhibit(cookie);
+                    glib::Propagation::Proceed
+                });
+            }
+        }
+    }
+    window
 }
 
 pub(super) fn open_reader(
@@ -129,7 +212,7 @@ pub(super) fn open_reader(
     title: String,
     offline: bool,
 ) {
-    let window = reader_window(parent, &title);
+    let window = reader_window(parent, &title, app.pref_bool("keepScreenOn"));
     let content = column(8);
     window.set_child(Some(&content));
     let scope = Scope::default();
@@ -179,7 +262,7 @@ fn load_chapter(
                     return;
                 }
                 let mode = mode
-                    .or_else(|| app.preferences["readerMode"].as_i64().map(|n| n as i32))
+                    .or_else(|| app.pref("readerMode").as_i64().map(|n| n as i32))
                     .unwrap_or(1);
                 if mode == 0 {
                     strip::show(
@@ -191,11 +274,22 @@ fn load_chapter(
                 let tools = row(8);
                 margins(&tools, 6);
                 tools.set_halign(gtk::Align::Center);
-                content.append(&tools);
+
                 let picture = gtk::Picture::new();
-                picture.set_vexpand(true);
-                picture.set_hexpand(true);
-                content.append(&picture);
+                let picture2 = gtk::Picture::new();
+                picture.set_can_shrink(true);
+                picture2.set_can_shrink(true);
+                picture2.set_visible(false);
+                let pictures = row(4);
+                pictures.set_halign(gtk::Align::Center);
+                pictures.append(&picture);
+                pictures.append(&picture2);
+                let viewport = gtk::ScrolledWindow::builder()
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&pictures)
+                    .build();
+                let chrome = mount_canvas(&content, &viewport, &tools);
                 let message = column(4);
                 content.append(&message);
                 let spin = gtk::SpinButton::with_range(1.0, count as f64, 1.0);
@@ -229,29 +323,103 @@ fn load_chapter(
                     }));
                 }
                 let reader = Rc::new(Reader {
-                    app,
+                    app: app.clone(),
                     key,
                     title,
                     scope,
                     images,
                     picture,
+                    picture2,
                     message,
                     prev: prev.clone(),
                     next: next.clone(),
+                    zoom: Cell::new(1.0),
+                    index: Cell::new(index as i32),
+                    dual: Cell::new(false),
+                    rtl: mode == 2,
+                    split: Cell::new(false),
+                    second_half: Cell::new(false),
+                    backward: Cell::new(false),
                 });
-                let s = spin.clone();
-                prev.connect_clicked(move |_| s.set_value(s.value() - 1.));
-                let s = spin.clone();
-                next.connect_clicked(move |_| s.set_value(s.value() + 1.));
+                let zoom_out = gtk::Button::with_label("−");
+                let zoom_in = gtk::Button::with_label("+");
+                let zoom_reset = gtk::Button::with_label(&app.tr("重置缩放"));
+                let dual = gtk::ToggleButton::with_label(&app.tr("双页"));
+                for button in [&zoom_out, &zoom_in, &zoom_reset] {
+                    button.set_tooltip_text(Some(&app.tr("缩放")));
+                    tools.append(button);
+                }
+                {
+                    let r = reader.clone();
+                    zoom_out.connect_clicked(move |_| {
+                        r.set_zoom(r.zoom.get() - 0.1);
+                        show_image(r.clone(), r.index.get());
+                    });
+                }
+                {
+                    let r = reader.clone();
+                    zoom_in.connect_clicked(move |_| {
+                        r.set_zoom(r.zoom.get() + 0.1);
+                        show_image(r.clone(), r.index.get());
+                    });
+                }
+                {
+                    let r = reader.clone();
+                    zoom_reset.connect_clicked(move |_| {
+                        r.set_zoom(1.0);
+                        show_image(r.clone(), r.index.get());
+                    });
+                }
+                dual.set_tooltip_text(Some(&app.tr("双页阅读")));
+                tools.append(&dual);
+                {
+                    let r = reader.clone();
+                    dual.connect_toggled(move |button| {
+                        r.dual.set(button.is_active());
+                        show_image(r.clone(), r.index.get());
+                    });
+                }
+                {
+                    let r = reader.clone();
+                    let s = spin.clone();
+                    prev.connect_clicked(move |_| {
+                        r.turn(&s, -1);
+                    });
+                }
+                {
+                    let r = reader.clone();
+                    let s = spin.clone();
+                    next.connect_clicked(move |_| {
+                        r.turn(&s, 1);
+                    });
+                }
                 let r = reader.clone();
                 spin.connect_value_changed(move |s| show_image(r.clone(), s.value_as_int() - 1));
+                let weak_reader = Rc::downgrade(&reader);
+                let target = spin.downgrade();
+                attach_taps(&viewport, &chrome, &app, mode, move |step| {
+                    if let (Some(r), Some(s)) = (weak_reader.upgrade(), target.upgrade()) {
+                        r.turn(&s, step);
+                    }
+                });
                 let keys = gtk::EventControllerKey::new();
                 let weak = window.downgrade();
                 let s = spin.clone();
+                let weak_reader = Rc::downgrade(&reader);
                 keys.connect_key_pressed(move |_, key, _, flags| {
                     let Some(w) = weak.upgrade() else {
                         return glib::Propagation::Proceed;
                     };
+                    if !w.is_active()
+                        || s.has_focus()
+                        || flags.intersects(
+                            gdk::ModifierType::CONTROL_MASK
+                                | gdk::ModifierType::ALT_MASK
+                                | gdk::ModifierType::SUPER_MASK,
+                        )
+                    {
+                        return glib::Propagation::Proceed;
+                    }
                     if key == gdk::Key::Escape {
                         if w.is_fullscreen() {
                             w.unfullscreen()
@@ -264,6 +432,18 @@ fn load_chapter(
                         } else {
                             w.fullscreen()
                         }
+                    } else if key == gdk::Key::plus || key == gdk::Key::equal {
+                        if let Some(reader) = weak_reader.upgrade() {
+                            reader.set_zoom(reader.zoom.get() + 0.1);
+                            show_image(reader.clone(), reader.index.get());
+                        }
+                        return glib::Propagation::Stop;
+                    } else if key == gdk::Key::minus {
+                        if let Some(reader) = weak_reader.upgrade() {
+                            reader.set_zoom(reader.zoom.get() - 0.1);
+                            show_image(reader.clone(), reader.index.get());
+                        }
+                        return glib::Propagation::Stop;
                     } else if !flags.is_empty() || s.has_focus() {
                         return glib::Propagation::Proceed;
                     } else if key == gdk::Key::Page_Down
@@ -275,9 +455,13 @@ fn load_chapter(
                                 gdk::Key::Right
                             }
                     {
-                        s.set_value(s.value() + 1.)
+                        if let Some(r) = weak_reader.upgrade() {
+                            r.turn(&s, 1);
+                        }
                     } else if matches!(key, gdk::Key::Left | gdk::Key::Right | gdk::Key::Page_Up) {
-                        s.set_value(s.value() - 1.)
+                        if let Some(r) = weak_reader.upgrade() {
+                            r.turn(&s, -1);
+                        }
                     } else {
                         return glib::Propagation::Proceed;
                     }
@@ -370,6 +554,116 @@ fn save_position(
     });
 }
 
+fn tap_step(layout: i64, x: f64, y: f64, flip_x: bool, flip_y: bool) -> i32 {
+    let x = if flip_x { 1. - x } else { x };
+    let y = if flip_y { 1. - y } else { y };
+    let (a, b) = (1. / 3., 2. / 3.);
+    let middle = (a..=b).contains(&x);
+    match layout {
+        1 if !middle => {
+            if x < a {
+                -1
+            } else {
+                1
+            }
+        }
+        2 if middle && (a..=b).contains(&y) => 0,
+        2 if y < a || x < a && y <= b => -1,
+        2 => 1,
+        3 if y >= a => {
+            if x < a {
+                -1
+            } else {
+                1
+            }
+        }
+        4 if !middle => 1,
+        4 if y > b => -1,
+        _ => 0,
+    }
+}
+
+fn half_bounds(width: usize, right: bool) -> std::ops::Range<usize> {
+    if right {
+        width / 2..width
+    } else {
+        0..width / 2
+    }
+}
+
+// Keep the image allocation stable while the tool strip is shown or hidden.
+fn mount_canvas(
+    content: &gtk::Box,
+    view: &gtk::ScrolledWindow,
+    tools: &gtk::Box,
+) -> gtk::ScrolledWindow {
+    let stage = gtk::Overlay::new();
+    stage.set_vexpand(true);
+    stage.set_child(Some(view));
+    let chrome = gtk::ScrolledWindow::builder()
+        .valign(gtk::Align::Start)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(tools)
+        .build();
+    chrome.add_css_class("background");
+    stage.add_overlay(&chrome);
+    content.append(&stage);
+    chrome
+}
+
+fn attach_taps(
+    scroll: &gtk::ScrolledWindow,
+    chrome: &gtk::ScrolledWindow,
+    app: &App,
+    mode: i32,
+    turn: impl Fn(i32) + 'static,
+) {
+    let enabled = app.pref_bool("tapToPage");
+    let chrome = chrome.downgrade();
+    let mut layout = app.pref_i64("readerTapLayout").unwrap_or(0);
+    if layout == 0 {
+        layout = if mode == 0 { 2 } else { 1 };
+    }
+    let flip_x = (mode == 2) != app.pref_bool("readerTapInvertH");
+    let flip_y = app.pref_bool("readerTapInvertV");
+    let tap = gtk::GestureClick::new();
+    tap.set_button(1);
+    let weak = scroll.downgrade();
+    let origin = Rc::new(Cell::new(None));
+    let press = origin.clone();
+    tap.connect_pressed(move |_, _, x, y| press.set(Some((x, y))));
+    let drag = origin.clone();
+    tap.connect_stopped(move |_| drag.set(None));
+    tap.connect_released(move |_, n, x, y| {
+        let Some((start_x, start_y)) = origin.take() else {
+            return;
+        };
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        if n != 1
+            || (x - start_x).hypot(y - start_y) > 8.
+            || view.width() <= 0
+            || view.height() <= 0
+        {
+            return;
+        }
+        let step = tap_step(
+            layout,
+            x / view.width() as f64,
+            y / view.height() as f64,
+            flip_x,
+            flip_y,
+        );
+        if enabled && step != 0 {
+            turn(step);
+        } else if let Some(bar) = chrome.upgrade() {
+            bar.set_visible(!bar.is_visible());
+        }
+    });
+    scroll.add_controller(tap);
+}
+
 struct Reader {
     app: Rc<App>,
     key: ChapterKey,
@@ -377,34 +671,125 @@ struct Reader {
     scope: Scope,
     images: Arc<ChapterImages>,
     picture: gtk::Picture,
+    picture2: gtk::Picture,
     message: gtk::Box,
     prev: gtk::Button,
     next: gtk::Button,
+    zoom: Cell<f64>,
+    index: Cell<i32>,
+    dual: Cell<bool>,
+    rtl: bool,
+    split: Cell<bool>,
+    second_half: Cell<bool>,
+    backward: Cell<bool>,
+}
+
+impl Reader {
+    fn turn(self: &Rc<Self>, spin: &gtk::SpinButton, step: i32) {
+        if self.split.get() && !self.dual.get() && self.second_half.get() == (step < 0) {
+            self.second_half.set(step > 0);
+            show_image(self.clone(), self.index.get());
+            return;
+        }
+        let next = spin.value() + f64::from(step) * if self.dual.get() { 2. } else { 1. };
+        if spin.value() <= 1. && step < 0 || spin.value() >= spin.adjustment().upper() && step > 0 {
+            return;
+        }
+        self.backward.set(step < 0);
+        spin.set_value(next);
+        self.backward.set(false);
+    }
+    fn set_zoom(&self, value: f64) {
+        self.zoom.set(value.clamp(0.5, 3.0));
+    }
 }
 
 fn show_image(reader: Rc<Reader>, index: i32) {
     let count = reader.images.count();
+    if reader.index.get() != index || reader.dual.get() {
+        reader
+            .second_half
+            .set(reader.backward.get() && !reader.dual.get());
+    }
+    reader.split.set(false);
+    reader.index.set(index.clamp(0, count.saturating_sub(1)));
     reader.prev.set_sensitive(index > 0);
     reader.next.set_sensitive(index + 1 < count);
     reader.scope.cancel();
     reader.picture.set_paintable(gdk::Paintable::NONE);
     loading(&reader.message, &reader.app);
     let images = reader.images.clone();
+    let crop = reader.app.pref_bool("readerCrop");
+    let filter = PageFilter::read(&reader.app);
+    let dual = reader.dual.get();
+    let allow_split = !dual && reader.app.pref_bool("readerSplitWide");
+    let right = reader.rtl != reader.second_half.get();
     reader.scope.clone().run(
         move |r| {
-            Pixels::decode(
+            let mut first = Pixels::page(
                 images
-                    .image(index, false, false, r)
+                    .image(index, crop, false, r.clone())
                     .map_err(|_| "加载失败")?,
-                false,
-            )
+                filter,
+            )?;
+            let split = allow_split && first.width > first.height;
+            if split {
+                let bounds = half_bounds(first.width as usize, right);
+                let bpp = if first.alpha { 4 } else { 3 };
+                let stride = bounds.len() * bpp;
+                let mut data = Vec::with_capacity(stride * first.height as usize);
+                for row in first.bytes.chunks_exact(first.stride) {
+                    data.extend_from_slice(&row[bounds.start * bpp..bounds.end * bpp]);
+                }
+                first.width = bounds.len() as i32;
+                first.stride = stride;
+                first.bytes = glib::Bytes::from_owned(data);
+            }
+            let second = if dual && index + 1 < count {
+                Some(Pixels::page(
+                    images
+                        .image(index + 1, crop, false, r)
+                        .map_err(|_| "加载失败")?,
+                    filter,
+                )?)
+            } else {
+                None
+            };
+            Ok((first, second, split))
         },
         move |result| match result {
-            Ok(pixels) => {
+            Ok((pixels, second, split)) => {
+                reader.split.set(split);
+                if !split {
+                    reader.second_half.set(false);
+                }
+                reader
+                    .prev
+                    .set_sensitive(index > 0 || reader.second_half.get());
+                reader
+                    .next
+                    .set_sensitive(index + 1 < count || split && !reader.second_half.get());
                 clear(&reader.message);
                 reader.picture.set_alternative_text(Some(&pixels.metadata));
                 reader.picture.set_tooltip_text(Some(&pixels.metadata));
+                reader.picture.set_size_request(
+                    (pixels.width as f64 * reader.zoom.get()).round() as i32,
+                    (pixels.height as f64 * reader.zoom.get()).round() as i32,
+                );
                 reader.picture.set_paintable(Some(&pixels.texture()));
+                if let Some(second) = second {
+                    reader.picture2.set_visible(true);
+                    reader.picture2.set_alternative_text(Some(&second.metadata));
+                    reader.picture2.set_tooltip_text(Some(&second.metadata));
+                    reader.picture2.set_size_request(
+                        (second.width as f64 * reader.zoom.get()).round() as i32,
+                        (second.height as f64 * reader.zoom.get()).round() as i32,
+                    );
+                    reader.picture2.set_paintable(Some(&second.texture()));
+                } else {
+                    reader.picture2.set_visible(false);
+                    reader.picture2.set_paintable(gdk::Paintable::NONE);
+                }
                 save_position(
                     &reader.app,
                     &reader.key,

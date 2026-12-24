@@ -215,12 +215,20 @@
         /you have been blocked|why have i been blocked|error(?:\s+code)?[\s:]*10(?:0[69]|20)\b/i.test(body.replace(/<[^>]+>/g, ' '));
     }
 
-    function shouldBrowserFallback(response) {
+    function challengePage(response, request) {
+      if (response.headers?.['cf-mitigated'] === 'challenge') return true;
+      if (!/text\/html/i.test(response.headers?.['content-type'] || '')) return false;
+      const body = responseText(response, request);
+      return /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*<\/title>|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(body) ||
+        (/cloudflare/i.test(body) && /<title[^>]*>\s*(?:请稍候|請稍候|请稍等|請稍等|しばらくお待ちください|잠시만 기다리세요|Un momento|Einen Moment|Один момент|لحظة واحدة)[\s.…!！]*<\/title>/i.test(body));
+    }
+
+    function shouldBrowserFallback(response, request) {
       const status = Number(response?.status);
       // 403/429 can be request-layer challenges or rate limits that a real
       // browser session may clear. Ordinary 5xx responses are origin-side
       // failures; opening a browser cannot repair them and only adds latency.
-      return status === 403 || status === 429;
+      return status === 403 || status === 429 || (status === 503 && challengePage(response, request));
     }
 
     function shouldRetryInBrowser(error, request) {
@@ -272,13 +280,31 @@
         if (!hasHeader(o.headers, 'content-type')) o.headers['Content-Type'] = 'application/x-www-form-urlencoded';
         delete o.form;
       }
-      // 统一采用原生请求优先；可判定的拦截由请求层回退到浏览器。
+      // 默认采用原生请求优先；可判定的拦截由请求层回退到浏览器。
       // 需要浏览器验证、年龄确认或动态页面的源仍可显式声明 mode: 'browser'。
       o.mode = o.mode || defaults.mode || 'auto';
+      const method = String(o.method).toUpperCase();
+      if ((method === 'GET' || method === 'HEAD') && (o.body != null || o.bodyBase64 != null)) {
+        throw new ParkError(ErrorCode.CONFIG, '请求参数无效');
+      }
+      if (method === 'POST' && o.readOnly === true && typeof o.body === 'string' && o.body.length > 699050) {
+        // Count UTF-8 bytes without materializing a second, percent-encoded body.
+        let bytes = 0;
+        for (const ch of o.body) {
+          const cp = ch.codePointAt(0);
+          bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+          if (bytes > 2097152) throw new ParkError(ErrorCode.CONFIG, '请求参数无效');
+        }
+      }
       if (o.mode === 'browser' && o.followRedirects === false) {
         throw new ParkError(ErrorCode.CONFIG, '浏览器网络不支持禁用重定向');
       }
       o.origin = o.origin || ((o.mode === 'browser' || o.mode === 'auto') && url.site(source, o.url)?.origin) || defaults.origin || '';
+      // 仅当宿主支持隔离文档时，明确标注的同源公开 GET 才选择文档读取。
+      if (o.document === true && method === 'GET' && canBrowserFallback(o) &&
+          !o.url.includes('#') && (!defaults.origin || o.origin === defaults.origin) &&
+          (!o.responseType || o.responseType === 'text') && !Object.keys(o.headers).length &&
+          native().preferDocumentNavigation === true) o.mode = 'browser';
       o.source = source.key;
       if (invocation !== undefined) o.invocation = invocation;
       let res;
@@ -288,7 +314,7 @@
         try {
           res = await native().request(nativeRequest);
           if (firewallBlocked(res, o)) throw new ParkError(ErrorCode.BLOCKED, '站点拒绝了当前网络的访问，请更换网络或代理后重试', {status: 403, diagnostics: {reason: 'FIREWALL_BLOCKED'}});
-          if (shouldBrowserFallback(res) && canBrowserFallback(o)) {
+          if (canBrowserFallback(o) && shouldBrowserFallback(res, o)) {
             try {
               res = await native().request({...o, mode: 'browser'});
               fallbackAttempted = true;
@@ -320,10 +346,7 @@
       if (address && res.confirmationRequired) {
         throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
       }
-      const responseType = String(res.headers['content-type'] || '').toLowerCase();
-      const challenge = res.headers['cf-mitigated'] === 'challenge' ||
-        (responseType.includes('text/html') &&
-          /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*<\/title>|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(responseText(res, o)));
+      const challenge = challengePage(res, o);
       if (address && challenge && ((['GET', 'HEAD'].includes(String(o.method).toUpperCase()) && o.body == null) ||
         (String(o.method).toUpperCase() === 'POST' && o.readOnly === true && typeof o.body === 'string')) && o.bodyBase64 == null) {
         throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
@@ -499,11 +522,11 @@
     randomBytes: (length) => call('crypto', 'randomBytes', { length }),
   };
 
-  function createCookies(source) {
+  function createCookies(source, invocation) {
     return {
-      get: (url) => call('cookies', 'get', { url, source: source.key }),
-      set: (url, cookies) => call('cookies', 'set', { url, cookies, source: source.key }),
-      clear: (url) => call('cookies', 'clear', { url, source: source.key }),
+      get: (url) => call('cookies', 'get', { url, source: source.key, invocation }),
+      set: (url, cookies) => call('cookies', 'set', { url, cookies, source: source.key, invocation }),
+      clear: (url) => call('cookies', 'clear', { url, source: source.key, invocation }),
     };
   }
 
@@ -751,6 +774,7 @@
     return {
       apiVersion: def.apiVersion || API_VERSION,
       minAppVersion: def.minAppVersion,
+      maxAppVersion: def.maxAppVersion,
       key: def.key,
       name: def.name,
       version: def.version || '0.0.0',
@@ -1384,8 +1408,10 @@
         // across awaits and nested source methods. Never use a global active ID.
         const http = invocation === undefined ? entry.def.http : createHttp(entry.def, invocation);
         const chatHttp = invocation === undefined ? entry.def.chatHttp : createChatHttp(entry.def, invocation);
+        const cookies = invocation === undefined ? entry.def.cookies : createCookies(entry.def, invocation);
         const receiver = invocation === undefined ? entry.def : new Proxy(entry.def, {
-          get: (def, property, receiver) => property === 'http' ? http : property === 'chatHttp' ? chatHttp : Reflect.get(def, property, receiver),
+          get: (def, property, receiver) => property === 'http' ? http : property === 'chatHttp' ? chatHttp :
+            property === 'cookies' ? cookies : Reflect.get(def, property, receiver),
           set: (def, property, value) => Reflect.set(def, property, value),
         });
         const value = await target.apply(receiver, args || []);

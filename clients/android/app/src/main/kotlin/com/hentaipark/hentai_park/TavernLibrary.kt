@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -56,6 +57,15 @@ internal class DraftWriter(initial:String, private val write:(String,String)->Un
     fun close(after:()->Unit={}) { changes.close();worker.invokeOnCompletion {after()} }
 }
 
+internal fun decodeTavernPortrait(raw: ByteArray, maxSize: Int): androidx.compose.ui.graphics.ImageBitmap? {
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(raw, 0, raw.size, options)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = 1
+    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxSize) options.inSampleSize *= 2
+    return BitmapFactory.decodeByteArray(raw, 0, raw.size, options)?.asImageBitmap()
+}
+
 internal fun readTavernFile(context: android.content.Context, uri: android.net.Uri): ByteArray {
     val bytes = java.io.ByteArrayOutputStream()
     requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
@@ -68,6 +78,21 @@ internal fun readTavernFile(context: android.content.Context, uri: android.net.U
         }
     }
     return bytes.toByteArray()
+}
+
+@Composable
+internal fun TavernBar(
+    prefs: ReaderPreferences,
+    title: String,
+    back: () -> Unit,
+    enabled: Boolean = true,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        ParkBackButton(prefs, enabled, back)
+        ParkBarTitle(title)
+        actions()
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -137,15 +162,13 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
             confirmButton = { TextButton(onClick = { actionError = null }) { Text(prefs.tr("返回")) } })
     }
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal=16.dp)) {
-        Row {
-            TextButton(onClick=leave) { Text(prefs.tr("返回")) }
-            TextButton(onClick={settings=true}) { Text(prefs.tr("AI 服务设置")) }
+        TavernBar(prefs, prefs.tr("已保存与会话"), leave) {
+            ParkTool(prefs.tr("AI 服务设置"), R.drawable.tune) { settings = true }
         }
-        Text(prefs.tr("已保存与会话"),style=MaterialTheme.typography.headlineSmall)
         if(importFailed) Text(prefs.tr("酒馆资源格式无效"))
         if(failed) { Failure("加载失败",prefs::tr) {revision++}; return@Column }
         val rows=catalog
-        if(rows==null) { CircularProgressIndicator(); return@Column }
+        if(rows==null) { PageLoading(); return@Column }
         val filtered = remember(rows, query) {
             val term = query.trim()
             rows.filter { (it.title + " " + it.searchTerms).contains(term, ignoreCase = true) }
@@ -176,36 +199,35 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
         val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f
         LazyColumn {
             item {
-                ListItem(headlineContent={ Text(prefs.tr("无痕模式")) },trailingContent={
+                ParkSearchInput(query, { query = it }, prefs.tr("搜索"), Modifier.fillMaxWidth())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
+                    ParkTool(prefs.tr("导入"), R.drawable.folder_action) {
+                        choose.launch(arrayOf("application/json","image/png","text/plain","application/octet-stream"))
+                    }
+                    listOf("character" to "角色卡","lorebook" to "世界书").forEach { (k,label)->
+                        ParkTool(prefs.tr("新建")+" "+prefs.tr(label), R.drawable.add_action) { uid=null; kind=k }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(prefs.tr("无痕模式"), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(prefs.incognito,onCheckedChange={ enabled->scope.launch {
                         try { prefs.setPrivateMode(enabled) } catch (_:StorageException) { failed=true }
                     } })
-                })
-                FlowRow {
-                    TextButton(onClick={choose.launch(arrayOf("application/json","image/png","text/plain","application/octet-stream"))}) {Text(prefs.tr("导入"))}
-                    listOf("character" to "角色卡","lorebook" to "世界书").forEach { (k,label)->
-                        TextButton(onClick={uid=null;kind=k}) { Text(prefs.tr("新建")+" "+prefs.tr(label)) }
-                    }
                 }
             }
-            item {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    OutlinedTextField(query, { query = it }, modifier = Modifier.weight(1f), singleLine = true,
-                        label = { Text(prefs.tr("搜索")) })
-                    Box {
-                        TextButton(onClick = { sortMenu = true }) { Text(prefs.tr("排序")) }
+            for((group,label) in listOf(false to "角色卡与世界书", true to "会话")) {
+                item { Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(prefs.tr(label), Modifier.weight(1f).padding(vertical=12.dp), style=MaterialTheme.typography.titleMedium)
+                    if (group) ParkFilterChip(tree,{tree=!tree},{Text(prefs.tr("分支会话"))})
+                    else Box {
+                        ParkTool(prefs.tr("排序"), R.drawable.swap_vertical) { sortMenu = true }
                         DropdownMenu(sortMenu, { sortMenu = false }) {
                             for ((value, label) in listOf(false to "最近更新", true to "名称")) {
                                 DropdownMenuItem(text = { Text(prefs.tr(label)) }, onClick = { byName = value; sortMenu = false })
                             }
                         }
                     }
-                }
-            }
-            for((group,label) in listOf(false to "角色卡与世界书", true to "会话")) {
-                item { Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                    Text(prefs.tr(label),Modifier.weight(1f).padding(vertical=12.dp),style=MaterialTheme.typography.titleMedium)
-                    if (group) FilterChip(tree,{tree=!tree},{Text(prefs.tr("分支会话"))})
                 } }
                 val entries = if (group) sessionRows else resources.map { it to 0 }
                 if(entries.isEmpty()) item { Text(prefs.tr(if(query.isNotBlank()) "没有找到" else if(group)"还没有会话" else "还没有保存角色卡或世界书")) }
@@ -266,7 +288,7 @@ internal fun TavernCard(store:ProgressStore,prefs:ReaderPreferences,uid:String?,
     }
     val current=editor
     if(failed) {Failure("酒馆资源加载失败",prefs::tr) {revision++};return}
-    if(current==null) {CircularProgressIndicator();return}
+    if(current==null) {PageLoading();return}
     key(revision,current.key) {
         TavernCardEditor(store,prefs,uid,kind,current,{editor=null;revision++},leave,remote)
     }
@@ -421,11 +443,13 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
             finally { saving = false }
         }
     }
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
+    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState())
+        .padding(horizontal = ParkGap.page).padding(bottom = ParkGap.page),
         verticalArrangement=Arrangement.spacedBy(10.dp)) {
-        Row {
-            TextButton(onClick=::back,enabled=!saving) {Text(prefs.tr("返回"))}
-            TextButton(onClick={proposal=true},enabled=!saving) {Text(prefs.tr("AI 创作"))}
+        val editorTitle = if (uid == null) prefs.tr("新建") + " " + prefs.tr(if (kind == "character") "角色卡" else "世界书")
+            else prefs.tr(if (kind == "character") "编辑角色卡" else "编辑世界书")
+        TavernBar(prefs, editorTitle, ::back, !saving) {
+            Button(enabled=!saving,onClick={save(false)}) {Text(prefs.tr("保存"))}
             if (uid!=null && beforeRestore==null) Box {
                 IconButton(enabled=!saving,onClick={tools=true}) {Icon(androidx.compose.ui.res.painterResource(R.drawable.more_action),prefs.tr("更多"))}
                 DropdownMenu(expanded=tools,onDismissRequest={tools=false}) {
@@ -439,9 +463,8 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
                     })
                 }
             }
-            TextButton(enabled=!saving,onClick={save(false)}) {Text(prefs.tr("保存"))}
         }
-        Text(prefs.tr(if(kind=="character") "编辑角色卡" else "编辑世界书"),style=MaterialTheme.typography.headlineSmall)
+        ParkTool(prefs.tr("AI 创作"), R.drawable.edit_action, enabled = !saving) { proposal = true }
         if (current.recovered && beforeRestore==null) {
             Text(prefs.tr("已恢复编辑草稿"))
             TextButton(enabled=!saving,onClick={discard=true}) {Text(prefs.tr("删除"))}
@@ -451,12 +474,7 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
             val bytes = portrait
             val preview by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, bytes) {
                 value = bytes?.let { raw -> withContext(Dispatchers.Default) {
-                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(raw,0,raw.size,options)
-                    options.inJustDecodeBounds = false
-                    options.inSampleSize = 1
-                    while (maxOf(options.outWidth,options.outHeight) / options.inSampleSize > 400) options.inSampleSize *= 2
-                    BitmapFactory.decodeByteArray(raw,0,raw.size,options)?.asImageBitmap()
+                    decodeTavernPortrait(raw, 400)
                 } }
             }
             preview?.let { Image(it,prefs.tr("头像"),Modifier.size(80.dp,100.dp)) }
@@ -469,7 +487,10 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
             else listOf("name" to "名称")
         labels.forEach { (field,label)->
             OutlinedTextField(fields.optString(field),{changed(listOf(field),JSONObject.quote(it))},Modifier.fillMaxWidth(),enabled=!saving,label={Text(prefs.tr(label))},
-                trailingIcon=if(field!="name") {{ TextButton(enabled=!saving,onClick={rewriting=listOf(field) to fields.optString(field)}) {Text(prefs.tr("AI 创作"))} }} else null)
+                trailingIcon=if(field!="name") {{ IconButton(enabled=!saving,onClick={rewriting=listOf(field) to fields.optString(field)}) {
+                    Icon(androidx.compose.ui.res.painterResource(R.drawable.edit_action),
+                        prefs.tr("AI 创作") + " · " + prefs.tr(label), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                } }} else null)
         }
         if (kind=="character") {
             Text(prefs.tr("其他开场白"),style=MaterialTheme.typography.titleSmall)

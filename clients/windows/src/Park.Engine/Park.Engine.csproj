@@ -12,4 +12,12 @@
     <ProjectReference Include="..\Park.Core\Park.Core.csproj" />
     <ProjectReference Include="..\Park.Library\Park.Library.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\..\..\native\park-ffi\src\confirmation.js"
+                      Link="Resources\confirmation.js"
+                      LogicalName="Park.Engine.Resources.confirmation.js" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\..\..\native\park-ffi\src\verification-ready.js"
+                      Link="Resources\verification-ready.js"
+                      LogicalName="Park.Engine.Resources.verification-ready.js" />
+  </ItemGroup>
 </Project>

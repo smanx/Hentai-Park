@@ -24,7 +24,13 @@ impl ActiveDownloads {
         for entry in fs::read_dir(dir).map_err(|_| Error::Unavailable)? {
             let entry = entry.map_err(|_| Error::Unavailable)?;
             let name = entry.file_name();
-            let Some((owner, _)) = name.to_str().and_then(|s| s.strip_prefix("active-")).and_then(|s| s.rsplit_once('-')) else { continue };
+            let Some((owner, _)) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("active-"))
+                .and_then(|s| s.rsplit_once('-'))
+            else {
+                continue;
+            };
             if !entry.file_type().map_err(|_| Error::Unavailable)?.is_file() {
                 return Err(Error::Invalid);
             }
@@ -185,8 +191,10 @@ pub fn with_chapter<T>(
 ) -> Result<T> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let plan = plan(&tx, source, work)?;
-    if plan.directory != expected || selection.is_some_and(|s| *s != plan.selection)
-        || !plan.chapters.iter().any(|(id, _)| id == chapter) {
+    if plan.directory != expected
+        || selection.is_some_and(|s| *s != plan.selection)
+        || !plan.chapters.iter().any(|(id, _)| id == chapter)
+    {
         return Err(Error::Unavailable);
     }
     let dir = if plan.media == "video" {
@@ -228,7 +236,12 @@ pub fn change_status(db: &mut Connection, source: &str, work: &str, resume: bool
     Ok(tx.commit()?)
 }
 
-fn write_queue_status(tx: &rusqlite::Transaction<'_>, uid: &str, t: &mut Value, resume: bool) -> Result<()> {
+fn write_queue_status(
+    tx: &rusqlite::Transaction<'_>,
+    uid: &str,
+    t: &mut Value,
+    resume: bool,
+) -> Result<()> {
     t["status"] = Value::from(if resume { 0 } else { 2 });
     t["error"] = Value::Null;
     tx.execute(
@@ -239,7 +252,11 @@ fn write_queue_status(tx: &rusqlite::Transaction<'_>, uid: &str, t: &mut Value, 
 }
 
 /// 在同一事务中重新核实每项状态，陈旧窗口不能重新启动已完成的下载。
-pub fn change_queue_batch(db: &mut Connection, targets: &[(String, String)], resume: bool) -> Result<Vec<(String, String)>> {
+pub fn change_queue_batch(
+    db: &mut Connection,
+    targets: &[(String, String)],
+    resume: bool,
+) -> Result<Vec<(String, String)>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut changed = Vec::new();
     for (source, work) in targets {
@@ -262,14 +279,20 @@ pub fn change_queue_batch(db: &mut Connection, targets: &[(String, String)], res
     tx.commit()?;
     Ok(changed)
 }
-pub fn record_failure(db: &mut Connection, source: &str, work: &str, selection: Option<&Value>) -> Result<bool> {
+pub fn record_failure(
+    db: &mut Connection,
+    source: &str,
+    work: &str,
+    selection: Option<&Value>,
+    error: &str,
+) -> Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let uid = format!("{source}:{work}");
     let (_, mut t) = task(&tx, &uid, source, work)?;
     let current = queued(&t) && selection.is_none_or(|choice| t["videoSelection"] == *choice);
     if current {
         t["status"] = Value::from(4);
-        t["error"] = Value::Null;
+        t["error"] = Value::from(error);
         tx.execute(
             "UPDATE download_tasks SET json=? WHERE uid=?",
             params![t.to_string(), uid],
@@ -277,6 +300,42 @@ pub fn record_failure(db: &mut Connection, source: &str, work: &str, selection: 
     }
     tx.commit()?;
     Ok(current)
+}
+
+/// 传输中的计数独立于已落盘的章节，重试时按实际复用的文件重新计算。
+pub fn record_progress(
+    db: &mut Connection,
+    source: &str,
+    work: &str,
+    chapter: &str,
+    selection: Option<&Value>,
+    done: u64,
+    total: u64,
+    bytes: u64,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let uid = format!("{source}:{work}");
+    let (_, mut row) = task(&tx, &uid, source, work)?;
+    if !queued(&row)
+        || selection.is_some_and(|choice| row["videoSelection"] != *choice)
+        || !row["chapters"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["id"] == chapter))
+        || row["completed"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c == chapter))
+    {
+        return Err(Error::Unavailable);
+    }
+    row["transfer"] = serde_json::json!({
+        "chapter": chapter, "done": done, "total": total, "bytes": bytes
+    });
+    tx.execute(
+        "UPDATE download_tasks SET json=? WHERE uid=?",
+        params![row.to_string(), uid],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 /// 文件已完整同步后才添加到 completed。重启可重用已写文件，部分章节不会标成完成。
 pub fn finish_chapter(
@@ -291,7 +350,8 @@ pub fn finish_chapter(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let uid = format!("{source}:{work}");
     let (_, mut t) = task(&tx, &uid, source, work)?;
-    if !queued(&t) || selection.is_some_and(|choice| t["videoSelection"] != *choice)
+    if !queued(&t)
+        || selection.is_some_and(|choice| t["videoSelection"] != *choice)
         || !t["chapters"]
             .as_array()
             .is_some_and(|cs| cs.iter().any(|c| c["id"] == chapter))
@@ -325,6 +385,7 @@ pub fn finish_chapter(
     if finished {
         t["status"] = Value::from(3);
     }
+    t.as_object_mut().ok_or(Error::Invalid)?.remove("transfer");
     t["total"] = Value::from(total);
     t["done"] = Value::from(count);
     t["error"] = Value::Null;

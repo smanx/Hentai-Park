@@ -112,10 +112,19 @@ pub struct SiteWindow {
 impl SiteWindow {
     /// Headers apply to the initial authorized document only.
     pub fn request_headers(&self) -> Result<std::collections::HashMap<String, String>, Error> {
-        if !self.active() { return Err(Error::Cancelled); }
-        self.session.request_headers.iter()
+        if !self.active() {
+            return Err(Error::Cancelled);
+        }
+        self.session
+            .request_headers
+            .iter()
             .filter(|(name, _)| *name != http::header::USER_AGENT)
-            .map(|(name, value)| Ok((name.as_str().to_owned(), value.to_str().map_err(|_| Error::Blocked)?.to_owned())))
+            .map(|(name, value)| {
+                Ok((
+                    name.as_str().to_owned(),
+                    value.to_str().map_err(|_| Error::Blocked)?.to_owned(),
+                ))
+            })
             .collect()
     }
     pub fn user_agent(&self) -> Option<String> {
@@ -126,19 +135,33 @@ impl SiteWindow {
             .ok()
             .map(str::to_owned)
     }
-    pub fn active(&self) -> bool { !self.epoch.is_cancelled() }
-    pub fn allowed(&self, url: &Url) -> bool {
-        let mut url=url.clone();
-        url.set_fragment(None);
-        self.active() && crate::public_https(&url) && crate::authorize(&url,&self.domains).is_ok()
+    pub fn active(&self) -> bool {
+        !self.epoch.is_cancelled()
     }
-    pub fn seed(&self) -> Result<Vec<(String,String)>, Error> {
-        let snapshot=self.snapshot.lock().map_err(|_|Error::Storage)?;
-        if !self.active() {return Err(Error::Cancelled);}
+    pub fn allowed(&self, url: &Url) -> bool {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        self.active() && crate::public_https(&url) && crate::authorize(&url, &self.domains).is_ok()
+    }
+    pub fn seed(&self) -> Result<Vec<(String, String)>, Error> {
+        let snapshot = self.snapshot.lock().map_err(|_| Error::Storage)?;
+        if !self.active() {
+            return Err(Error::Cancelled);
+        }
         Ok(seed_entries(&snapshot, &self.domains))
     }
-    pub fn finish_login(&self, url:&Url, cookies:&[String]) -> Result<(),Error> {
-        self.finish(url, cookies, None)
+    pub fn login_cookies(
+        &self,
+        url: &Url,
+    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
+        if !self.login || !self.allowed(url) {
+            return Err(Error::Blocked);
+        }
+        self.session.cookies(url, &self.domains)
+    }
+
+    pub fn finish_login(&self, url: &Url, cookies: &[String]) -> Result<(), Error> {
+        self.finish(url, cookies, None, &[])
     }
 
     pub fn finish_verification(
@@ -147,6 +170,16 @@ impl SiteWindow {
         cookies: &[String],
         user_agent: &str,
     ) -> Result<(), Error> {
+        self.finish_checked_verification(url, cookies, user_agent, &[])
+    }
+
+    pub fn finish_checked_verification(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        user_agent: &str,
+        required: &[String],
+    ) -> Result<(), Error> {
         if user_agent.is_empty()
             || user_agent.len() > 1024
             || !user_agent.bytes().all(|b| (32..127).contains(&b))
@@ -154,41 +187,98 @@ impl SiteWindow {
             return Err(Error::Blocked);
         }
         let ua = http::HeaderValue::from_str(user_agent).map_err(|_| Error::Blocked)?;
-        self.finish(url, cookies, Some(ua))
+        self.finish(url, cookies, Some(ua), required)
     }
 
-    fn finish(&self, url: &Url, cookies: &[String], agent: Option<http::HeaderValue>) -> Result<(),Error> {
-        if !self.login || !self.allowed(url) || cookies.len()>1024 {return Err(Error::Blocked);}
-        let mut snapshot=self.snapshot.lock().map_err(|_|Error::Storage)?;
-        let mut state=self.session.lock()?;
-        if !self.active() {return Err(Error::Cancelled);}
-        let mut incoming=CookieStore::default();
+    pub fn verification_cookies_ready(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        required: &[String],
+    ) -> bool {
+        self.verification_snapshot(url, cookies, required)
+            .is_ok_and(|snapshot| snapshot.is_some())
+    }
+
+    fn verification_snapshot(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        required: &[String],
+    ) -> Result<Option<CookieStore>, Error> {
+        if !self.login || !self.allowed(url) || !self.active() || cookies.len() > 1024 {
+            return Err(Error::Blocked);
+        }
+        let mut incoming = CookieStore::default();
         for line in cookies {
             let raw = parse_webview_cookie(url, &self.domains, line.as_str())?;
-            incoming.insert_raw(&raw,url).map_err(|_|Error::Blocked)?;
+            incoming.insert_raw(&raw, url).map_err(|_| Error::Blocked)?;
         }
-        let mut next=state.jar.clone();
-        let mut seen=snapshot.clone();
+        if !required.is_empty() {
+            let active = incoming.matches(url);
+            if required.iter().any(|name| {
+                !active
+                    .iter()
+                    .any(|cookie| cookie.name() == name && !cookie.value().is_empty())
+            }) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(incoming))
+    }
+
+    fn finish(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        agent: Option<http::HeaderValue>,
+        required: &[String],
+    ) -> Result<(), Error> {
+        if !self.login || !self.allowed(url) || cookies.len() > 1024 {
+            return Err(Error::Blocked);
+        }
+        let mut snapshot = self.snapshot.lock().map_err(|_| Error::Storage)?;
+        let mut state = self.session.lock()?;
+        if !self.active() {
+            return Err(Error::Cancelled);
+        }
+        let incoming = self
+            .verification_snapshot(url, cookies, required)?
+            .ok_or(Error::Blocked)?;
+        let mut next = state.jar.clone();
+        let mut seen = snapshot.clone();
         // 当前地址可见的旧条目才可删除；另一网络请求已改动的条目不能被旧窗口覆盖。
-        for old in snapshot.matches(url).into_iter().chain(incoming.matches(url)) {
-            let domain=String::from(&old.domain);
-            if !Url::parse(&format!("https://{domain}/")).is_ok_and(|u|self.allowed(&u)) {continue;}
-            let path=old.path.as_ref();
-            let name=old.name();
-            if snapshot.get(&domain,path,name)!=state.jar.get(&domain,path,name) {return Err(Error::Cancelled);}
-            next.remove(&domain,path,name);
-            seen.remove(&domain,path,name);
+        for old in snapshot
+            .matches(url)
+            .into_iter()
+            .chain(incoming.matches(url))
+        {
+            let domain = String::from(&old.domain);
+            if !Url::parse(&format!("https://{domain}/")).is_ok_and(|u| self.allowed(&u)) {
+                continue;
+            }
+            let path = old.path.as_ref();
+            let name = old.name();
+            if snapshot.get(&domain, path, name) != state.jar.get(&domain, path, name) {
+                return Err(Error::Cancelled);
+            }
+            next.remove(&domain, path, name);
+            seen.remove(&domain, path, name);
         }
         for updated in incoming.iter_unexpired() {
-            if !updated.matches(url) {return Err(Error::Blocked);}
-            next.insert(updated.clone(),url).map_err(|_|Error::Blocked)?;
-            seen.insert(updated.clone(),url).map_err(|_|Error::Blocked)?;
+            if !updated.matches(url) {
+                return Err(Error::Blocked);
+            }
+            next.insert(updated.clone(), url)
+                .map_err(|_| Error::Blocked)?;
+            seen.insert(updated.clone(), url)
+                .map_err(|_| Error::Blocked)?;
         }
         state.commit(next)?;
         if let Some(agent) = agent {
             state.verified_agents.insert(url.origin(), agent);
         }
-        *snapshot=seen;
+        *snapshot = seen;
         Ok(())
     }
 }
@@ -254,19 +344,27 @@ impl Session {
                 changed = true;
             }
         }
-        if let Some(ua) = agent {
-            state.verified_agents.insert(url.origin(), ua);
-        }
         if changed {
             state.commit(next)?;
+        }
+        if let Some(ua) = agent {
+            state.verified_agents.insert(url.origin(), ua);
         }
         Ok(())
     }
 
-    pub fn site_window(&self, domains: Vec<String>, login: bool) -> Result<SiteWindow,Error> {
-        if !self.purpose.credentials() {return Err(Error::Blocked);}
-        let state=self.lock()?;
-        Ok(SiteWindow {session:self.clone(),domains,epoch:state.generation.clone(),login,snapshot:Mutex::new(state.jar.clone())})
+    pub fn site_window(&self, domains: Vec<String>, login: bool) -> Result<SiteWindow, Error> {
+        if !self.purpose.credentials() {
+            return Err(Error::Blocked);
+        }
+        let state = self.lock()?;
+        Ok(SiteWindow {
+            session: self.clone(),
+            domains,
+            epoch: state.generation.clone(),
+            login,
+            snapshot: Mutex::new(state.jar.clone()),
+        })
     }
     pub(crate) fn verified_agent(&self, url: &Url) -> Result<Option<http::HeaderValue>, Error> {
         Ok(self.lock()?.verified_agents.get(&url.origin()).cloned())
@@ -336,7 +434,6 @@ impl Session {
         version: &serde_json::Value,
         settings: &serde_json::Value,
         account: &serde_json::Value,
-        proxy: &str,
     ) -> Result<String, Error> {
         use sha2::{Digest, Sha256};
         if !self.purpose.credentials() {
@@ -365,7 +462,8 @@ impl Session {
                 cookie.value(),
             );
         }
-        let serialized = serde_json::to_vec(&(version, settings, account, auth, proxy))
+        // Keep the former empty proxy slot for existing subscription fingerprints.
+        let serialized = serde_json::to_vec(&(version, settings, account, auth, ""))
             .map_err(|_| Error::Storage)?;
         Ok(format!("{:x}", Sha256::digest(serialized)))
     }

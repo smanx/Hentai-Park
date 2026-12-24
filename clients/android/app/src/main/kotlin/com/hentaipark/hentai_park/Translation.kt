@@ -22,7 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-internal const val translationNotice = "翻译时，所选标题、简介、标签、评论、正文、字幕、弹幕及搜索词会发送给 Google 翻译。已命中当前语言词包的内容不发送；账号凭据、Cookie 和阅读记录不作为翻译数据发送。"
+internal const val translationNotice = "内置翻译会将所选标题、简介、标签、评论、正文、字幕、弹幕及搜索词发送至 Google 翻译。若遇限流或连接故障，相关文字会发送至微软翻译。命中当前语言词包的内容、账号凭据、Cookie 和阅读记录不会发送。"
 private val translationSlots = Semaphore(2)
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -31,14 +31,15 @@ internal fun TranslationTargets(prefs: ReaderPreferences, selected: Set<String>,
     Text(prefs.tr("目标语言"))
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for ((code, label) in translationLanguages) {
-            FilterChip(code in selected, { change(if (code in selected) selected - code else selected + code) },
+            ParkFilterChip(code in selected, { change(if (code in selected) selected - code else selected + code) },
                 label = { Text(label) }, enabled = enabled)
         }
     }
 }
 
 @Composable
-internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences, submit: (List<String>) -> Unit) {
+internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences,
+                                      submit: (List<String>) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var open by remember(original) { mutableStateOf(false) }
@@ -47,13 +48,10 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
     var failed by remember(open) { mutableStateOf(false) }
     var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     DisposableEffect(original, open) { onDispose { job?.cancel() } }
-    ParkCapsuleChip(
-        label = prefs.tr("多语言搜索"),
-        selected = false,
-        onClick = { open = true },
-        leadingIcon = R.drawable.translate_action,
-        isTab = false,
-    )
+    IconButton(onClick = { open = true }) {
+        Icon(painterResource(R.drawable.translate_action), prefs.tr("多语言搜索"),
+            Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(prefs.tr("多语言搜索")) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(prefs.tr("将关键词翻译为所选语言，同时搜索原词和译词并合并结果。"))
@@ -70,7 +68,7 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
                     prefs.translationTargets(chosen)
                     val terms = coroutineScope {
                         chosen.map { target -> async {
-                            try { translate(context,prefs.proxy,original,target) }
+                            try { translate(context,original,target) }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (_: Exception) { null }
                         } }.awaitAll().filterNotNull()
@@ -86,13 +84,15 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
         }) { Text(prefs.tr("翻译并搜索")) } })
 }
 
-internal suspend fun translate(context: Context, proxy: String, original: String, target: String): String {
+internal suspend fun translate(context: Context, original: String, target: String): String {
     return translationSlots.withPermit {
-        sourceCall(context, proxy) { service, request ->
+        sourceCall(context) { service, request ->
             buildString {
                 var start = 0
                 while (start < original.length) {
-                    var end = (start + 1000).coerceAtMost(original.length)
+                    // A CJK code unit may take nine bytes once URL-encoded. Keep
+                    // the GET line below 8 KiB even with punctuation-free prose.
+                    var end = (start + 800).coerceAtMost(original.length)
                     if (end < original.length) {
                         if (original[end].isLowSurrogate()) end--
                         val boundary = original.lastIndexOfAny(charArrayOf('\n',' ','。','！','？'), end - 1)
@@ -114,12 +114,15 @@ internal suspend fun translate(context: Context, proxy: String, original: String
     }
 }
 
+private class TranslationFeedback(var lastRound: Int = -1)
+private val LocalTranslationFeedback = staticCompositionLocalOf { TranslationFeedback() }
 private val LocalTranslationRetry = compositionLocalOf<MutableIntState> { error("Missing translation page") }
 
 @Composable
 internal fun TranslationPage(identity: Any?, content: @Composable () -> Unit) {
     val retry = remember(identity) { mutableIntStateOf(0) }
-    CompositionLocalProvider(LocalTranslationRetry provides retry, content = content)
+    val feedback = remember(identity) { TranslationFeedback() }
+    CompositionLocalProvider(LocalTranslationRetry provides retry, LocalTranslationFeedback provides feedback, content = content)
 }
 
 @Composable
@@ -134,10 +137,18 @@ internal enum class PageTranslation(val manual: Boolean, val original: Boolean) 
 }
 
 @Composable
-internal fun PageTranslationAction(prefs: ReaderPreferences, mode: PageTranslation, icon: Boolean, change: (PageTranslation) -> Unit) {
+internal fun PageTranslationAction(
+    prefs: ReaderPreferences,
+    mode: PageTranslation,
+    icon: Boolean,
+    tint: androidx.compose.ui.graphics.Color? = null,
+    change: (PageTranslation) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     val label = prefs.tr("内容翻译")
-    if (icon) IconButton(onClick = { open=true }) { Icon(painterResource(R.drawable.translate_action), label) }
+    val active = mode.enabled(prefs) && !mode.original
+    val resolvedTint = if (active) MaterialTheme.colorScheme.primary else tint ?: LocalContentColor.current
+    if (icon) IconButton(onClick = { open=true }) { Icon(painterResource(R.drawable.translate_action), label, tint = resolvedTint) }
     else TextButton(onClick = { open=true }) { Text(label) }
     if (open) PageTranslationSheet(prefs, mode, { open=false }, change)
 }
@@ -175,20 +186,33 @@ internal fun PageTranslationSheet(prefs: ReaderPreferences, mode: PageTranslatio
 
 @Composable
 internal fun RemoteText(original: String, active: Boolean, prefs: ReaderPreferences, style: TextStyle = LocalTextStyle.current,
-                        maxLines: Int = Int.MAX_VALUE, selectable:Boolean=false, onOverflow: ((Boolean) -> Unit)? = null) {
+                        maxLines: Int = Int.MAX_VALUE, selectable:Boolean=false, cardTitle: Boolean = false, minLines: Int = 1,
+                        silentFailure: Boolean = false, onOverflow: ((Boolean) -> Unit)? = null) {
     val context = LocalContext.current
     val target = translationCode(prefs.copy.locale())
     var translated by remember(original, target, active) { mutableStateOf<String?>(null) }
     var failed by remember(original, target, active) { mutableStateOf(false) }
     var attempt by remember(original, target) { mutableIntStateOf(0) }
-    LaunchedEffect(original, target, active, attempt, translationRetry(), prefs.proxy) {
+    val feedback = LocalTranslationFeedback.current
+    val round = translationRetry()
+    LaunchedEffect(original, target, active, attempt, round) {
         if (!active || original.isBlank() || translated != null) return@LaunchedEffect
         failed = false
-        try { translated = translate(context, prefs.proxy, original, target) }
+        try { translated = translate(context, original, target) }
         catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { failed = true }
+        catch (error: Exception) {
+            if (silentFailure || (round == 0 && !cardTitle)) {
+                // 自动翻译失败保留原文，不在每个段落下方刷屏重试按钮
+            } else if (!cardTitle) failed = true
+            else if (round > 0 && feedback.lastRound != round) {
+                feedback.lastRound = round
+                val message = if (error is uniffi.park_ffi.SourceFailure.Limit)
+                    "内容翻译请求过于频繁或额度已用尽，请稍后重试" else "翻译失败，请重试"
+                android.widget.Toast.makeText(context, prefs.tr(message), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
     }
-    if (selectable) SelectableArticleText(translated ?: original,prefs,style) else Text(translated ?: original, style = style, maxLines=maxLines, overflow=if(maxLines==Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
+    if (selectable) SelectableArticleText(translated ?: original,prefs,style) else Text(translated ?: original, style = style, minLines=minLines, maxLines=maxLines, overflow=if(maxLines==Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
         onTextLayout={onOverflow?.invoke(it.hasVisualOverflow)})
     if (failed) TextButton(onClick = { attempt++ }) { Text(prefs.tr("翻译失败，请重试")) }
 }

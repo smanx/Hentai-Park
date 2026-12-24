@@ -1,7 +1,8 @@
 // 页面公共组件及读取状态管理。刷新沿用当前请求，旧请求失效后不再提交结果。
-import { useEffect, useState, type ReactNode } from 'react';
-import { EmptyState, StatusMessage } from '@hentai-park/design-system';
+import { useContext, useEffect, useState, type ReactNode } from 'react';
+import { CoverCardSkeleton, EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { ApiError } from './api.js';
+import { AppNavigate, navigateClick } from './app/app-context.js';
 import {
   // 仅向获得授权的页面提供局部人工验证入口。
   ReadVerification,
@@ -29,19 +30,51 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: Rea
   const [state, setState] = useState<{ data?: T; loading: boolean; refreshing?: boolean; error?: unknown; keys: React.DependencyList; refreshKey?: unknown }>({ data: cached?.data as T | undefined, loading: cached?.data === undefined, refreshing: cached?.data !== undefined, keys, refreshKey });
   useEffect(() => { const retry = () => setAttempt((value) => value + 1); window.addEventListener('hp:retry-read', retry); return () => window.removeEventListener('hp:retry-read', retry); }, []);
   useEffect(() => { const resume = () => { if (state.loading || state.refreshing || state.error) { if (state.data !== undefined && !releaseDiscarded) setResumeRefresh(value=>value+1); else setAttempt(value=>value+1); } }; window.addEventListener('hp:resume-read', resume); return () => window.removeEventListener('hp:resume-read', resume); }, [state.loading, state.refreshing, state.error, state.data, Boolean(releaseDiscarded)]);
-  useEffect(() => { let active = true; let resolvedData: T | undefined; const abort = new AbortController(); setState(previous => { const data = !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined); return { data, loading: data === undefined, refreshing: data !== undefined, keys, refreshKey }; }); void load(abort.signal).then((data) => { if (cacheKey) cacheAsync(cacheKey, data); if (active) { resolvedData = data; setState({ data, loading: false, refreshing: false, error: undefined, keys, refreshKey }); } else releaseDiscarded?.(data); }).catch((error) => { if (active) setState(previous => ({ data: !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined), loading: false, refreshing: false, error, keys, refreshKey })); }); return () => { active = false; abort.abort(); if (resolvedData !== undefined) releaseDiscarded?.(resolvedData); }; }, [...deps, attempt, refreshKey, resumeRefresh]);
+  useEffect(() => { let active = true; let resolvedData: T | undefined; const abort = new AbortController(); setState(previous => { const data = !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined); return { data, loading: data === undefined, refreshing: data !== undefined, keys, refreshKey }; }); void load(abort.signal).then((data) => { if (active) { if (cacheKey) cacheAsync(cacheKey, data); resolvedData = data; setState({ data, loading: false, refreshing: false, error: undefined, keys, refreshKey }); } else releaseDiscarded?.(data); }).catch((error) => { if (active) setState(previous => ({ data: !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined), loading: false, refreshing: false, error, keys, refreshKey })); }); return () => { active = false; abort.abort(); if (resolvedData !== undefined) releaseDiscarded?.(resolvedData); }; }, [...deps, attempt, refreshKey, resumeRefresh]);
   if (!sameKeys(state.keys)) return {data:undefined,loading:true,refreshing:false,error:undefined};
   if (!Object.is(state.refreshKey,refreshKey)) { const data = releaseDiscarded ? undefined : state.data; return {data,loading:data===undefined,refreshing:data!==undefined,error:undefined}; }
   return state;
 }
 
 export function PageHeader({ title, description, children }: { title: string; description?: string; children?: ReactNode }) { return <section className="page-header"><div><h1>{title}</h1>{description ? <p>{description}</p> : null}</div>{children ? <div className="page-header-actions">{children}</div> : null}</section>; }
+export function PageLoading({ label = t('正在加载') }: { label?: string }) {
+  return (
+    <div className="page-loading" role="status" aria-label={label}>
+      <span className="inline-spinner" aria-hidden="true" />
+    </div>
+  );
+}
+
 /** 有明确读取上下文时就地重试，避免同时刷新页面上不相关的数据。 */
-export function StateView({ loading, error, empty, emptyDetail, emptyAction, children, read }: {
-  loading?: boolean; error?: unknown; empty?: boolean; emptyDetail?: string; emptyAction?: ReactNode; children: ReactNode;
+export function StateView({ loading, error, empty, emptyDetail, emptyAction, skeleton = 'none', children, read }: {
+  loading?: boolean; error?: unknown; empty?: boolean; emptyDetail?: string; emptyAction?: ReactNode;
+  skeleton?: 'grid' | 'list' | 'none' | ReactNode;
+  children: ReactNode;
   read?: { source: string; onRetry: () => void };
 }) {
-  if (loading) return <StatusMessage title={t('正在加载')} />;
+  const navigate = useContext(AppNavigate);
+  if (loading) {
+    if (skeleton === 'grid') {
+      return (
+        <div className="state-skeleton-grid" role="status" aria-busy="true" aria-label={t('正在加载')}>
+          {Array.from({ length: 8 }, (_, index) => (
+            <CoverCardSkeleton key={index} />
+          ))}
+        </div>
+      );
+    }
+    if (skeleton === 'list') {
+      return (
+        <div className="state-skeleton-list" role="status" aria-busy="true" aria-label={t('正在加载')}>
+          {Array.from({ length: 6 }, (_, index) => (
+            <div className="state-skeleton-row" key={index} aria-hidden="true" />
+          ))}
+        </div>
+      );
+    }
+    if (skeleton && skeleton !== 'none') return <>{skeleton}</>;
+    return <PageLoading />;
+  }
   if (error) {
     const retry = read?.onRetry ?? (() => window.dispatchEvent(new Event('hp:retry-read')));
     return <StatusMessage tone="danger" title={t('无法加载内容')}>
@@ -49,7 +82,7 @@ export function StateView({ loading, error, empty, emptyDetail, emptyAction, chi
       <div className="action-row">
         {read && verificationIdOf(error) ? <ReadVerification {...read} error={error} /> :
           error instanceof ApiError && error.causeCategory === 'source' && /AUTH|LOGIN|VERIFICATION|CLOUDFLARE/.test(error.code ?? '') ?
-            <a className="chip" href="/sources">{t('前往站点登录或验证')}</a> : null}
+            <a className="chip" href="/sources" onClick={(event) => navigateClick(event, navigate, '/sources')}>{t('前往站点登录或验证')}</a> : null}
         <button className="chip" onClick={retry}>{t('重试加载')}</button>
       </div>
     </StatusMessage>;

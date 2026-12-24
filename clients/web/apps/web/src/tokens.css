@@ -1,6 +1,6 @@
 @layer reset, tokens, base, components, utilities;
 
-/* Shared visual language. Breakpoints only change layout and density. */
+/* Shared semantic roles with separate phone and desktop surfaces. */
 @layer tokens {
   :root {
     --safe-top: env(safe-area-inset-top, 0px);
@@ -27,6 +27,8 @@
     --browse-surface: #ffffff;
     --browse-muted: #555d69;
     --browse-border: rgb(15 23 42 / 9%);
+    --cover-surface: #e6ebf3;
+    --cover-inner-border: rgb(15 23 42 / 10%);
     --browse-active: #edf4ff;
     --browse-accent: var(--control-accent);
     --control-surface: rgb(15 23 42 / 5%);
@@ -61,6 +63,8 @@
     --browse-surface: #161c26;
     --browse-muted: #a6b1c2;
     --browse-border: rgb(226 232 240 / 10%);
+    --cover-surface: #121720;
+    --cover-inner-border: rgb(226 232 240 / 10%);
     --browse-active: #1c2d48;
     --browse-accent: var(--control-accent);
     --control-surface: rgb(226 232 240 / 8%);
@@ -84,8 +88,38 @@
   }
 }
 
-::selection { background: var(--control-soft); color: var(--control-text); }
-:focus-visible { outline: 2.5px solid var(--focus); outline-offset: 2px; }
+@layer tokens {
+  @media (max-width: 839px) {
+    :root {
+      --mobile-canvas: #f5f3ef;
+      --browse-text: #1f1e1c;
+      --browse-muted: #625e57;
+      --browse-border: #e0dcd4;
+      --control-surface: #e4e1da;
+      --control-text: var(--browse-text);
+      --mobile-nav-surface: #efede8;
+      background: var(--mobile-canvas);
+      color: var(--browse-text);
+    }
+    :root[data-theme='dark'] {
+      --mobile-canvas: #11100f;
+      --browse-surface: #1e1d1a;
+      --browse-text: #ece9e3;
+      --browse-muted: #a39e94;
+      --browse-border: #34322e;
+      --control-surface: #312f2b;
+      --control-text: var(--browse-text);
+      --mobile-nav-surface: #181715;
+      background: var(--mobile-canvas);
+      color: var(--browse-text);
+    }
+  }
+}
+
+@layer base {
+  ::selection { background: var(--control-soft); color: var(--control-text); }
+  :focus-visible { outline: 2.5px solid var(--focus); outline-offset: 2px; }
+}
 
 @media (forced-colors: active) {
   :root, :root[data-theme='dark'] {

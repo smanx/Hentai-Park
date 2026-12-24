@@ -31,7 +31,7 @@ internal object DictionaryRepository {
     var revision by mutableIntStateOf(0)
         private set
     suspend fun index(context: Context, prefs: ReaderPreferences): DictionaryIndex {
-        val index = sourceCall(context,prefs.proxy) { service, request -> service.officialDictionaries(request) }
+        val index = sourceCall(context) { service, request -> service.officialDictionaries(request) }
         try {
             versions = JSONArray(index.packages()).objects().associate {
                 (it.getString("source") to it.getString("locale")) to it.getString("version")
@@ -41,7 +41,7 @@ internal object DictionaryRepository {
     }
     suspend fun install(context: Context, prefs: ReaderPreferences, site: String, locale: String, index: DictionaryIndex?) {
         val bytes = index?.let {
-            sourceCall(context,prefs.proxy) { service, request -> service.officialDictionary(it,site,locale,request) }
+            sourceCall(context) { service, request -> service.officialDictionary(it,site,locale,request) }
         }
         withContext(Dispatchers.IO) { Dictionaries.install(context,prefs.store,site,locale,bytes) }
         revision++
@@ -192,7 +192,8 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(prefs.tr("翻译包管理"),style = MaterialTheme.typography.titleLarge)
+            Text(prefs.tr("翻译包管理"), style = MaterialTheme.typography.titleLarge,
+                fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
             Button(enabled = !busy && targets.isNotEmpty() && !allInstalled, onClick = { operate {
                 val failures = mutableListOf<String>()
                 var done = 0
@@ -216,14 +217,15 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
             if (site != null) {
                 val displayName by produceState(names[site] ?: site,site,names) {
                     value = names[site] ?: site
-                    try { value = org.json.JSONObject(sourceCall(context,prefs.proxy) { service, request ->
+                    try { value = org.json.JSONObject(sourceCall(context) { service, request ->
                         service.pluginDescription(site,request)
                     }).optString("name",value) }
                     catch (e: CancellationException) { throw e } catch (_: Exception) { /* 未安装的站点使用内置名称。 */ }
                 }
                 SettingChoice(prefs.tr("站点"),site,sites.associateWith { names[it] ?: it },!busy,summary=displayName) { selection = it }
                 SettingChoice(prefs.tr("语言"),locale,locales.associateWith { languages[it] ?: it },!busy) { language = it }
-                Text(prefs.tr("词包优先显示译文；未命中时按内容翻译开关处理，搜索与屏蔽仍使用原文"))
+                Text(prefs.tr("词包优先显示译文；未命中时按内容翻译开关处理，搜索与屏蔽仍使用原文"),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 local?.optJSONArray("provenance").objects().forEach {
                     Text(listOf("name","license","scope").map { field -> it.optString(field) }
                         .filter(String::isNotBlank).joinToString(" · "),style = MaterialTheme.typography.bodySmall)
@@ -240,9 +242,12 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
             if (busy || inventory == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (progress.isNotEmpty()) Text(progress)
             if (message.isNotEmpty()) Text(message)
-            OutlinedButton(enabled = !busy,onClick = { operate {
-                DictionaryRepository.index(context,prefs).close(); prefs.tr("已更新可用词包列表")
-            } }) { Text(prefs.tr("检查官方可用词包")) }
+            ParkTool(prefs.tr("检查官方可用词包"), R.drawable.refresh_action, !busy) {
+                operate {
+                    DictionaryRepository.index(context,prefs).close()
+                    prefs.tr("已更新可用词包列表")
+                }
+            }
         }
     }
     if (confirming && site != null) AlertDialog(onDismissRequest = { confirming = false },

@@ -90,6 +90,11 @@ extension ProgressSession {
     try await run { store, _ in try store.savePreference(name: limit.rawValue, json: String(value)) }
   }
 
+  public func setComicPdfLimit(_ pages: Int32) async throws {
+    guard (0...5000).contains(pages) else { throw SiteReadError.malformed }
+    try await run { store, _ in try store.savePreference(name: "pdfPagesPerFile", json: String(pages)) }
+  }
+
   public func comicPdfLimit() async throws -> Int32 {
     try await preferences(DownloadPreferences.self).pdfPagesPerFile ?? 300
   }
@@ -201,6 +206,24 @@ extension ProgressSession {
   public func videoDownloadInfo(_ work: LibraryWork) async throws -> DownloadRowInfo {
     guard work.media == "video", work.downloaded else { throw SiteReadError.malformed }
     return try await run { store, _ in try store.downloadRowInfo(source: work.source, work: work.workId) }
+  }
+
+  public func downloadRowInfo(_ work: LibraryWork) async throws -> DownloadRowInfo {
+    guard work.downloaded, !work.invalidDownload else { throw SiteReadError.malformed }
+    return try await run { store, _ in try store.downloadRowInfo(source: work.source, work: work.workId) }
+  }
+
+  public func offlineCoverAsset(_ work: LibraryWork) async throws -> PageImage? {
+    guard work.downloaded, !work.invalidDownload, work.media == "comic", let first = work.chapters.first else {
+      return nil
+    }
+    let key = ChapterKey(source: work.source, workId: work.workId, chapterId: first.id)
+    let cache = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    return try await run { store, request in
+      let images = try store.chapterImages(key: key, cacheDirectory: cache.path)
+      guard images.count() > 0 else { return nil }
+      return try images.image(index: 0, crop: false, preload: false, request: request)
+    }
   }
 
   public func chooseVideoDownloadLine(key: ChapterKey, lines: VideoLines, index: UInt32) async throws {

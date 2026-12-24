@@ -1,7 +1,7 @@
 use crate::{
     connect::{connect, AddressPolicy},
     policy::{authorize, public_address, redirect},
-    Error, Session,
+    Error, Purpose, Session,
 };
 use bytes::Bytes;
 use http::{header, HeaderMap, Method, StatusCode};
@@ -47,9 +47,13 @@ enum HostScope {
     PublicResource,
 }
 
+/// Receives only the destination origin. Empty means DIRECT, None means lookup failed.
+pub type ProxyResolver = Arc<dyn Fn(String) -> Option<String> + Send + Sync>;
+
 pub struct Transport {
+    site_dns_fallback: std::sync::atomic::AtomicBool,
     pub(crate) tls: Arc<ClientConfig>,
-    pub(crate) proxy: Option<Url>,
+    proxy: Option<ProxyResolver>,
     pool: Arc<Mutex<ConnectionPool>>,
 }
 #[derive(Clone)]
@@ -70,11 +74,16 @@ pub struct Response {
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct PoolKey {
+    proxy: Option<Url>,
+    // Hyper drives each connection on the runtime that spawned it. A plugin's
+    // current-thread runtime stops polling when its invocation returns.
+    runtime: tokio::runtime::Id,
     partition: u64,
     scheme: String,
     host: String,
     port: u16,
     pinned: Option<IpAddr>,
+    fallback: bool,
 }
 
 struct H1Entry {
@@ -137,16 +146,23 @@ impl ConnectionPool {
         });
     }
 
-    fn checkout(&mut self, key: &PoolKey, epoch: &CancellationToken) -> Option<PooledSender> {
+    fn checkout(
+        &mut self,
+        key: &PoolKey,
+        epoch: &CancellationToken,
+        allow_h2: bool,
+    ) -> Option<PooledSender> {
         self.prune_locked();
-        if let Some(entry) = self.h2.get_mut(key) {
-            if !epoch.is_cancelled() && !entry.sender.is_closed() {
-                entry.last_used = Instant::now();
-                return Some(PooledSender::H2 {
-                    sender: entry.sender.clone(),
-                    task: entry.task.clone(),
-                    reused: true,
-                });
+        if allow_h2 {
+            if let Some(entry) = self.h2.get_mut(key) {
+                if !epoch.is_cancelled() && !entry.sender.is_closed() {
+                    entry.last_used = Instant::now();
+                    return Some(PooledSender::H2 {
+                        sender: entry.sender.clone(),
+                        task: entry.task.clone(),
+                        reused: true,
+                    });
+                }
             }
         }
         if let Some(list) = self.h1.get_mut(key) {
@@ -244,7 +260,9 @@ pub struct WireResponse {
     deadline: tokio::time::Instant,
 }
 impl WireResponse {
-    pub(crate) fn idle_timeout(&mut self,timeout:Duration){self.deadline=tokio::time::Instant::now()+timeout}
+    pub fn idle_timeout(&mut self, timeout: Duration) {
+        self.deadline = tokio::time::Instant::now() + timeout;
+    }
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, Error> {
         loop {
             let frame = tokio::select! {biased;_=self.cancel.cancelled()=>return Err(Error::Cancelled),_=self.epoch.cancelled()=>return Err(Error::Cancelled),
@@ -275,45 +293,90 @@ impl WireResponse {
 }
 
 impl Transport {
-    pub fn new(proxy: Option<Url>, roots: RootCertStore) -> Result<Self, Error> {
-        let tls = Self::tls_builder()?.with_root_certificates(roots).with_no_client_auth();
+    pub fn set_site_dns_fallback(&self, enabled: bool) {
+        self.site_dns_fallback
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn new(proxy: Option<ProxyResolver>, roots: RootCertStore) -> Result<Self, Error> {
+        let tls = Self::tls_builder()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Self::configured(proxy, tls)
     }
 
-    pub fn with_system_trust(proxy: Option<Url>, certs: Vec<Vec<u8>>) -> Result<Self, Error> {
+    pub fn with_system_trust(
+        proxy: Option<ProxyResolver>,
+        certs: Vec<Vec<u8>>,
+    ) -> Result<Self, Error> {
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         if certs.is_empty() {
             use rustls_platform_verifier::BuilderVerifierExt;
-            let tls = Self::tls_builder()?.with_platform_verifier()
-                .map_err(|_| Error::Tls)?.with_no_client_auth();
+            let tls = Self::tls_builder()?
+                .with_platform_verifier()
+                .map_err(|_| Error::Tls)?
+                .with_no_client_auth();
             return Self::configured(proxy, tls);
         }
         Self::new(proxy, Self::system_roots(certs)?)
     }
 
-    fn tls_builder() -> Result<rustls::ConfigBuilder<ClientConfig,rustls::WantsVerifier>, Error> {
+    fn tls_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions().map_err(|_| Error::Tls)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Tls)
     }
 
-    fn configured(proxy: Option<Url>, mut tls: ClientConfig) -> Result<Self, Error> {
-        if proxy.as_ref().is_some_and(|p| {
-            !matches!(p.scheme(), "http" | "https")
-                || p.host().is_none()
-                || p.path() != "/"
-                || p.username() != ""
-                || p.password().is_some()
-                || p.query().is_some()
-                || p.fragment().is_some()
-        }) {
-            return Err(Error::Blocked);
-        }
+    fn configured(proxy: Option<ProxyResolver>, mut tls: ClientConfig) -> Result<Self, Error> {
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
+            site_dns_fallback: false.into(),
             proxy,
             tls: Arc::new(tls),
             pool: Arc::new(Mutex::new(ConnectionPool::default())),
         })
+    }
+
+    pub(crate) async fn proxy_for(&self, url: &Url) -> Result<Option<Url>, Error> {
+        let Some(resolve) = self.proxy.clone() else {
+            return Ok(None);
+        };
+        if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+            return Ok(None);
+        }
+        // PAC and platform callbacks must never see paths, credentials or signed queries.
+        let origin = format!("{}/", url.origin().ascii_serialization());
+        let value = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || resolve(origin)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Network)?
+        .ok_or(Error::Network)?;
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let p = Url::parse(&value).map_err(|_| Error::Blocked)?;
+        if !matches!(p.scheme(), "http" | "https")
+            || p.host().is_none()
+            || p.path() != "/"
+            || p.port() == Some(0)
+            || crate::connect::proxy_authorization(&p).is_err()
+            || p.query().is_some()
+            || p.fragment().is_some()
+        {
+            return Err(Error::Blocked);
+        }
+        Ok(Some(p))
+    }
+
+    fn tls_for(&self, purpose: Purpose) -> Arc<ClientConfig> {
+        if purpose == Purpose::Translation {
+            crate::connect::http1_tls_config(&self.tls)
+        } else {
+            self.tls.clone()
+        }
     }
     pub fn public_roots() -> RootCertStore {
         RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
@@ -344,22 +407,74 @@ impl Transport {
         } else {
             HostScope::Declared
         };
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, None, scope).await
+        self.buffered(
+            session, domains, request, max_bytes, timeout, cancel, None, scope, false,
+        )
+        .await
     }
     pub async fn execute_plugin(
-        &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
-        timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>,
+        &self,
+        session: &Session,
+        domains: &[String],
+        request: Request,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        read: Option<&crate::ReadScope>,
     ) -> Result<Response, Error> {
-        if session.purpose() != crate::Purpose::Source { return Err(Error::Blocked); }
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, read, HostScope::PluginHttp).await
+        self.execute_plugin_query(
+            session, domains, request, max_bytes, timeout, cancel, read, false,
+        )
+        .await
+    }
+    pub async fn execute_plugin_query(
+        &self,
+        session: &Session,
+        domains: &[String],
+        request: Request,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        read: Option<&crate::ReadScope>,
+        read_only_text: bool,
+    ) -> Result<Response, Error> {
+        if session.purpose() != crate::Purpose::Source {
+            return Err(Error::Blocked);
+        }
+        self.buffered(
+            session,
+            domains,
+            request,
+            max_bytes,
+            timeout,
+            cancel,
+            read,
+            HostScope::PluginHttp,
+            read_only_text,
+        )
+        .await
     }
     async fn buffered(
-        &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
-        timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>, scope: HostScope,
+        &self,
+        session: &Session,
+        domains: &[String],
+        request: Request,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        read: Option<&crate::ReadScope>,
+        scope: HostScope,
+        read_only_text: bool,
     ) -> Result<Response, Error> {
         let head = request.method == Method::HEAD;
-        let idempotent = matches!(request.method, Method::GET | Method::HEAD);
-        let max_attempts = if idempotent { 3 } else { 1 };
+        let idempotent = (matches!(request.method, Method::GET | Method::HEAD)
+            && request.body.is_none())
+            || (read_only_text && request.method == Method::POST && request.body.is_some());
+        let max_attempts = if idempotent && !read.is_some_and(|scope| scope.is_replay()) {
+            3
+        } else {
+            1
+        };
         let overall_deadline = tokio::time::Instant::now() + timeout;
         let mut last_err = Error::Network;
 
@@ -385,7 +500,15 @@ impl Transport {
             }
             let step = async {
                 let mut response = self
-                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read)
+                    .open_scoped(
+                        session,
+                        domains,
+                        request.clone(),
+                        remaining,
+                        cancel,
+                        scope,
+                        read.map(|s| (s, read_only_text)),
+                    )
                     .await?;
                 let mut data = Vec::new();
                 while let Some(chunk) = response.next_chunk().await? {
@@ -415,7 +538,13 @@ impl Transport {
                     if idempotent
                         && attempt + 1 < max_attempts
                         && matches!(resp.status.as_u16(), 408 | 500 | 502 | 503 | 504)
-                        && tokio::time::Instant::now() + Duration::from_millis(950) < overall_deadline
+                        && !resp
+                            .headers
+                            .get("cf-mitigated")
+                            .is_some_and(|v| v == "challenge")
+                        && tokio::time::Instant::now()
+                            + Duration::from_millis(800 + 150 * (attempt + 1) as u64)
+                            < overall_deadline
                     {
                         last_err = Error::Network;
                         continue;
@@ -441,14 +570,22 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<WireResponse, Error> {
-        self.open_scoped(session, domains, request, timeout, cancel, HostScope::Declared, None)
-            .await
+        self.open_scoped(
+            session,
+            domains,
+            request,
+            timeout,
+            cancel,
+            HostScope::Declared,
+            None,
+        )
+        .await
     }
     pub async fn open_media(
         &self,
         session: &Session,
         domains: &[String],
-        mut request: Request,
+        request: Request,
         timeout: Duration,
         cancel: &CancellationToken,
         session_scope: bool,
@@ -456,12 +593,11 @@ impl Transport {
         if session.purpose() != crate::Purpose::Media {
             return Err(Error::Blocked);
         }
-        // Some media CDNs require a client identifier even for anonymous reads.
-        request
-            .headers
-            .entry(header::USER_AGENT)
-            .or_insert(header::HeaderValue::from_static("HentaiPark"));
-        let scope = if session_scope { HostScope::PublicResource } else { HostScope::Declared };
+        let scope = if session_scope {
+            HostScope::PublicResource
+        } else {
+            HostScope::Declared
+        };
         self.open_scoped(session, domains, request, timeout, cancel, scope, None)
             .await
     }
@@ -473,7 +609,7 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
         scope: HostScope,
-        read: Option<&crate::ReadScope>,
+        read: Option<(&crate::ReadScope, bool)>,
     ) -> Result<WireResponse, Error> {
         let epoch = session.token()?;
         let deadline = tokio::time::Instant::now() + timeout;
@@ -491,8 +627,10 @@ impl Transport {
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
         scope: HostScope,
-        read: Option<&crate::ReadScope>,
+        read: Option<(&crate::ReadScope, bool)>,
     ) -> Result<WireResponse, Error> {
+        let allow_h2 = session.purpose() != Purpose::Translation;
+        let tls = self.tls_for(session.purpose());
         let original = request.url.origin();
         let mut original_chain = true;
         if scope == HostScope::PublicResource
@@ -502,12 +640,11 @@ impl Transport {
         {
             return Err(Error::Blocked);
         }
-        if request.connect_address.is_some_and(|ip| {
-            !ip.is_ipv4()
-                || !public_address(ip)
-                || matches!(ip,IpAddr::V4(v) if matches!(v.octets(),[198,18|19,_,_]))
-        }) || request.connect_address.is_some()
-            && (!public_https(&request.url) || authorize(&request.url, domains).is_err())
+        if request
+            .connect_address
+            .is_some_and(|ip| !ip.is_ipv4() || !public_address(ip))
+            || request.connect_address.is_some()
+                && (!public_https(&request.url) || authorize(&request.url, domains).is_err())
         {
             return Err(Error::Blocked);
         }
@@ -541,7 +678,17 @@ impl Transport {
             request.headers.remove(header::AUTHORIZATION);
         }
         for _ in 0..8 {
-            if let Some(scope) = read { scope.hop(&request, epoch)?; }
+            if let Some((scope, read_only)) = read {
+                if read_only && request.method == Method::POST && request.body.is_some() {
+                    scope.record_query(
+                        &request.url,
+                        request.body.as_deref().unwrap_or_default(),
+                        epoch,
+                    )?;
+                } else {
+                    scope.hop(&request, epoch)?;
+                }
+            }
             let url = &request.url;
             let target_allowed = match session.purpose() {
                 crate::Purpose::ExternalImage => public_image_https(url),
@@ -555,8 +702,11 @@ impl Transport {
             let external_read = scope == HostScope::PluginHttp && !declared;
             if external_read {
                 // 普通插件可读取公开外域资源。站点 Cookie、任意自定义凭据和连接地址不能外借。
-                if !public_https(url) || !matches!(request.method, Method::GET | Method::HEAD)
-                    || request.body.is_some() || (url.origin() == original && request.connect_address.is_some()) {
+                if !public_https(url)
+                    || !matches!(request.method, Method::GET | Method::HEAD)
+                    || request.body.is_some()
+                    || (url.origin() == original && request.connect_address.is_some())
+                {
                     return Err(Error::Blocked);
                 }
                 crate::policy::strip_cross_origin(&mut request.headers);
@@ -568,8 +718,14 @@ impl Transport {
             } else {
                 None
             };
-            let addresses = if session.purpose() == crate::Purpose::Media {
-                AddressPolicy::PublicMedia
+            let fallback = matches!(
+                session.purpose(),
+                Purpose::Source | Purpose::Media | Purpose::ExternalImage | Purpose::Translation
+            ) && self
+                .site_dns_fallback
+                .load(std::sync::atomic::Ordering::Acquire);
+            let addresses = if fallback {
+                AddressPolicy::SiteDnsFallback
             } else {
                 AddressPolicy::AllPublic
             };
@@ -583,13 +739,13 @@ impl Transport {
                         }
                     }
                 } else if scope == HostScope::PublicResource
-                    && session.purpose() == crate::Purpose::ExternalImage
+                    && matches!(
+                        session.purpose(),
+                        crate::Purpose::ExternalImage | crate::Purpose::Media
+                    )
                     && !outbound_headers.contains_key(header::USER_AGENT)
                 {
-                    if let Some(agent) = session
-                        .user_agent
-                        .clone()
-                        .or(session.verified_agent(url)?)
+                    if let Some(agent) = session.user_agent.clone().or(session.verified_agent(url)?)
                     {
                         outbound_headers.insert(header::USER_AGENT, agent);
                     }
@@ -604,7 +760,8 @@ impl Transport {
             if !external_read && !outbound_headers.contains_key(header::COOKIE) {
                 let value = session.header(url, epoch)?;
                 if !value.is_empty() {
-                    outbound_headers.insert(header::COOKIE, value.parse().map_err(|_| Error::Blocked)?);
+                    outbound_headers
+                        .insert(header::COOKIE, value.parse().map_err(|_| Error::Blocked)?);
                 }
             }
             outbound_headers.insert(
@@ -618,12 +775,16 @@ impl Transport {
 
             let host_str = url.host_str().ok_or(Error::Blocked)?.to_owned();
             let port = url.port_or_known_default().ok_or(Error::Blocked)?;
+            let proxy = self.proxy_for(url).await?;
             let pool_key = PoolKey {
+                proxy: proxy.clone(),
+                runtime: tokio::runtime::Handle::current().id(),
                 partition: session.id,
                 scheme: url.scheme().to_owned(),
                 host: host_str,
                 port,
                 pinned,
+                fallback,
             };
 
             let build_req = |is_h2: bool| -> Result<http::Request<Full<Bytes>>, Error> {
@@ -634,9 +795,7 @@ impl Transport {
                 } else {
                     &url[Position::BeforePath..Position::AfterQuery]
                 };
-                let mut builder = http::Request::builder()
-                    .method(&request.method)
-                    .uri(uri);
+                let mut builder = http::Request::builder().method(&request.method).uri(uri);
                 let headers = builder.headers_mut().ok_or(Error::Blocked)?;
                 headers.clone_from(&outbound_headers);
                 if is_h2 {
@@ -664,14 +823,14 @@ impl Transport {
                     .pool
                     .lock()
                     .ok()
-                    .and_then(|mut guard| guard.checkout(&pool_key, epoch));
+                    .and_then(|mut guard| guard.checkout(&pool_key, epoch, allow_h2));
                 let mut outcome = None;
                 for _ in 0..2 {
                     let sender_choice = match pooled.take() {
                         Some(s) => s,
                         None => {
                             let (socket, is_h2) =
-                                connect(url, pinned, self.proxy.as_ref(), self.tls.clone(), addresses)
+                                connect(self, url, pinned, proxy.as_ref(), tls.clone(), addresses)
                                     .await?;
                             if is_h2 {
                                 let (sender, connection) =
@@ -755,13 +914,15 @@ impl Transport {
                                 Ok(resp) => {
                                     let ver = resp.version();
                                     let close = ver == http::Version::HTTP_10
-                                        || resp.headers().get_all(header::CONNECTION).iter().any(|v| {
-                                            v.to_str().ok().is_some_and(|s| {
-                                                s.to_ascii_lowercase()
-                                                    .split(',')
-                                                    .any(|t| t.trim() == "close")
-                                            })
-                                        });
+                                        || resp.headers().get_all(header::CONNECTION).iter().any(
+                                            |v| {
+                                                v.to_str().ok().is_some_and(|s| {
+                                                    s.to_ascii_lowercase()
+                                                        .split(',')
+                                                        .any(|t| t.trim() == "close")
+                                                })
+                                            },
+                                        );
                                     outcome = Some((
                                         resp,
                                         task.clone(),
@@ -785,7 +946,9 @@ impl Transport {
                 outcome.ok_or(Error::Network)?
             };
             let status = response.status();
-            if !external_read { session.accept(url, response.headers(), epoch)?; }
+            if !external_read {
+                session.accept(url, response.headers(), epoch)?;
+            }
             if request.follow_redirects && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = response.headers().get(header::LOCATION) {
                     let next = url
@@ -851,17 +1014,32 @@ mod tests {
     #[test]
     fn transport_configures_http2_alpn_and_http1_helper_uses_http1() {
         let t = Transport::new(None, Transport::public_roots()).expect("transport");
-        assert_eq!(t.tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(
+            t.tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
         let h1 = crate::connect::http1_tls_config(&t.tls);
         assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            t.tls_for(Purpose::Translation).alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
+        assert_eq!(
+            t.tls_for(Purpose::Source).alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 
     #[test]
     fn sessions_isolate_ids_and_track_external_image_user_agent() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = Sessions::new(dir.path());
-        let a = sessions.partition("site_a", Purpose::ExternalImage).unwrap();
-        let b = sessions.partition("site_b", Purpose::ExternalImage).unwrap();
+        let a = sessions
+            .partition("site_a", Purpose::ExternalImage)
+            .unwrap();
+        let b = sessions
+            .partition("site_b", Purpose::ExternalImage)
+            .unwrap();
         assert_ne!(a.id, b.id);
         let custom = a.with_user_agent(http::HeaderValue::from_static("CustomUA/1.0"));
         assert_eq!(custom.user_agent.as_ref().unwrap(), "CustomUA/1.0");
@@ -878,11 +1056,14 @@ mod tests {
         })));
         let epoch1 = CancellationToken::new();
         let key1 = PoolKey {
+            proxy: None,
+            runtime: tokio::runtime::Handle::current().id(),
             partition: 1,
             scheme: "https".to_owned(),
             host: "example.com".to_owned(),
             port: 443,
             pinned: None,
+            fallback: false,
         };
         let key2 = PoolKey {
             partition: 2,
@@ -898,9 +1079,31 @@ mod tests {
                 epoch: epoch1.clone(),
             },
         );
-        assert!(pool.checkout(&key2, &epoch1).is_none());
-        let checked = pool.checkout(&key1, &epoch1);
-        assert!(matches!(checked, Some(PooledSender::H1 { reused: true, .. })));
+        assert!(pool.checkout(&key2, &epoch1, true).is_none());
+        let other_runtime = std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .handle()
+                .id()
+        })
+        .join()
+        .unwrap();
+        assert!(pool
+            .checkout(
+                &PoolKey {
+                    runtime: other_runtime,
+                    ..key1.clone()
+                },
+                &epoch1,
+                true,
+            )
+            .is_none());
+        let checked = pool.checkout(&key1, &epoch1, true);
+        assert!(matches!(
+            checked,
+            Some(PooledSender::H1 { reused: true, .. })
+        ));
 
         let (a2, _b2) = tokio::io::duplex(64);
         let (sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(a2))
@@ -919,6 +1122,6 @@ mod tests {
             },
         );
         epoch1.cancel();
-        assert!(pool.checkout(&key1, &epoch1).is_none());
+        assert!(pool.checkout(&key1, &epoch1, true).is_none());
     }
 }
